@@ -1,0 +1,2 @@
+# protobuf コード生成 (buf generate) 用。telemetry/src/nanopb/ のランタイムと版を合わせる。
+nanopb==0.4.9.3

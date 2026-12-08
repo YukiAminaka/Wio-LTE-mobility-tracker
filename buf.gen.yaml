@@ -1,0 +1,15 @@
+# nanopb の C コードを生成する。リポジトリ直下で `buf generate` を実行する。
+# 生成器は env/ の Python 仮想環境に入れた nanopb (requirements.txt) を使う。
+# telemetry/src/nanopb/ のランタイムと同じバージョンに揃えること。
+version: v2
+clean: true
+plugins:
+  - local: env/bin/protoc-gen-nanopb
+    out: telemetry/src/proto
+    opt:
+      # *.options をここから探す
+      - --options-path=proto
+      # 生成した .pb.c から .pb.h を同じディレクトリとして include する
+      - --strip-path
+      # Arduino の include パスに nanopb は無いので、スケッチ内のランタイムを相対パスで参照する
+      - --library-include-format=#include "../../../nanopb/%s"

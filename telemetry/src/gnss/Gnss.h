@@ -2,8 +2,8 @@
 #include <cstdint>
 
 struct GNSSData {
-    double latitude;
-    double longitude;
+    int32_t lat_e7;   // Latitude  [deg * 1e7] (raw UBX value, no rounding)
+    int32_t lon_e7;   // Longitude [deg * 1e7] (raw UBX value, no rounding)
     long altitude;    // mm
     uint8_t siv;      // Number of satellites in view
 };

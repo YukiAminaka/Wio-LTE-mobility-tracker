@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package telemetry.v1;
+
+// クラウドへ送信する 1 レコード。
+message Telemetry {
+  // 送信ごとにインクリメントする通し番号。欠損・重複の検出に使う。
+  uint32 sequence = 1;
+  // GNSS 時刻から得た UNIX 時刻 [ms]。時刻未確定なら 0。
+  uint64 timestamp_ms = 2;
+  // 緯度 [deg * 1e7]
+  // double (8 byte 固定) ではなく u-blox の分解能そのままの整数で持ち、
+  // varint によりペイロードを小さくする。
+  sint32 lat_e7 = 3;
+  // 経度 [deg * 1e7]
+  sint32 lon_e7 = 4;
+  // 捕捉衛星数。proto に 8bit 型は無いので uint32 とし、
+  // telemetry.options の int_size:IS_8 で C 側を uint8_t にする。
+  uint32 siv = 5;
+  // 姿勢角 [deg]
+  float roll = 6;
+  float pitch = 7;
+  // 方位 [deg]
+  float heading = 8;
+  // 速度 [m/s]
+  float speed = 9;
+}

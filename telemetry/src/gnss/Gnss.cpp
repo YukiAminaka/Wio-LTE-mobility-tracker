@@ -5,9 +5,6 @@
 
 static SFE_UBLOX_GNSS_SERIAL gnss_; // シリアル通信でu-blox GNSSモジュールと通信するためのオブジェクト
 
-// u-blox UBX protocol returns coordinates in 1e-7 degrees
-static constexpr double UBX_COORD_SCALE = 10000000.0;
-
 // Shared state (protected by mutex_)
 static portMUX_TYPE mutex_ = portMUX_INITIALIZER_UNLOCKED;
 static GNSSData data_ = {};
@@ -16,8 +13,8 @@ static GNSSTime time_ = {};
 // Auto PVT callback - called by checkCallbacks() when new NAV-PVT arrives
 static void pvtCallback(UBX_NAV_PVT_data_t *pvt) {
     taskENTER_CRITICAL(&mutex_);
-    data_.latitude  = pvt->lat / UBX_COORD_SCALE;
-    data_.longitude = pvt->lon / UBX_COORD_SCALE;
+    data_.lat_e7    = pvt->lat;     // u-blox UBX: 1e-7 deg, stored as-is
+    data_.lon_e7    = pvt->lon;
     data_.altitude  = pvt->height;  // mm above ellipsoid (matches former getAltitude())
     data_.siv       = pvt->numSV;
     time_.year      = pvt->year;

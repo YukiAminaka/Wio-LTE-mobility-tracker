@@ -270,6 +270,66 @@ arduino-cli upload --fqbn SeeedJP:stm32:WioLTE src/MyFirstSketch
 
 以降は「編集 → コンパイル → DFU モード → 書き込み → RST → 動作確認」を繰り返します。`/tmp` のビルド結果が削除された場合は、再度コンパイルしてください。
 
+## 8. 送信データを Protocol Buffers でシリアライズする（nanopb + Buf）
+
+クラウドへ送る構造化データは Protocol Buffers で定義し、[Buf](https://buf.build/) と [nanopb](https://jpa.kapsi.fi/nanopb/) の生成器で C コードを生成します。nanopb は動的メモリを使わないため、マイコン向けです。
+
+```text
+buf.yaml / buf.gen.yaml            Buf の設定（lint・コード生成）
+requirements.txt                   生成器 nanopb のバージョン指定
+proto/telemetry/v1/
+├── telemetry.proto                メッセージ定義
+└── telemetry.options              nanopb 用オプション（C 側の整数幅など）
+telemetry/src/
+├── nanopb/                        nanopb ランタイム（0.4.9.3 を同梱、zlib ライセンス）
+└── proto/telemetry/v1/            生成コード（*.pb.c / *.pb.h、手で編集しない）
+```
+
+生成コードはリポジトリに含めているため、スケッチのビルドだけなら Buf や Python は不要です。`.proto` / `.options` を変更したときだけ再生成します。
+
+### 生成ツールの準備（初回のみ）
+
+[Buf CLI](https://buf.build/docs/cli/installation/) をインストールし、リポジトリ直下で nanopb 生成器を Python 仮想環境 `env/` に入れます。
+
+```bash
+python3 -m venv env
+env/bin/pip install -r requirements.txt
+```
+
+### lint とコード生成
+
+```bash
+buf lint
+buf generate
+```
+
+`telemetry/src/proto/` 以下が作り直されます。生成器 (`requirements.txt`) とランタイム (`telemetry/src/nanopb/pb.h` の `NANOPB_VERSION`) のバージョンは必ず揃えてください。ずれると `#error Regenerate this file ...` でコンパイルが止まります。
+
+### スケッチからエンコードする
+
+```cpp
+#include "src/proto/telemetry/v1/telemetry.pb.h"
+#include "src/nanopb/pb_encode.h"
+
+telemetry_v1_Telemetry msg = telemetry_v1_Telemetry_init_zero;
+GNSSData g = gnss.getData();
+msg.sequence = seq++;
+msg.lat_e7   = g.lat_e7;   // ドライバも 1e-7 度の整数で持つのでそのまま代入
+msg.lon_e7   = g.lon_e7;
+msg.siv      = g.siv;
+
+uint8_t buf[telemetry_v1_Telemetry_size];   // 最大エンコード長（生成ヘッダで定義）
+pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
+if (!pb_encode(&stream, telemetry_v1_Telemetry_fields, &msg)) {
+  SerialUSB.println(PB_GET_ERROR(&stream));
+}
+// buf[0 .. stream.bytes_written) がシリアライズ結果
+```
+
+- エンコード後の最大長は `telemetry_v1_Telemetry_size`（現在 52 byte）です。
+- 結果はバイナリなので、`Wio.SocketSend(connectId, const byte*, int)` のようにデータ長を渡す API で送ります（`const char*` 版は NUL 終端の文字列として扱われます）。
+- 受信側では同じ `.proto` から各言語のコードを生成してデコードします。手元での確認は `protoc -I proto --decode=telemetry.v1.Telemetry telemetry/v1/telemetry.proto < data.bin` でできます。
+
 ## 困ったとき
 
 | 症状 | 確認すること |

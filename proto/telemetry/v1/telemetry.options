@@ -1,0 +1,5 @@
+# nanopb 用オプション。
+# https://jpa.kapsi.fi/nanopb/docs/reference.html#generator-options
+
+# 捕捉衛星数は C 側で uint8_t にする
+telemetry.v1.Telemetry.siv  int_size:IS_8
