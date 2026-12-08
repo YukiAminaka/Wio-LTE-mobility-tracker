@@ -1,0 +1,51 @@
+name: Buf CI
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+    branches: ["main"]
+    paths:
+      - "**.proto"
+      - "**.options"
+      - "**/buf.yaml"
+      - "**/buf.lock"
+      - "buf.gen.yaml"
+      - "requirements.txt"
+      - "telemetry/src/proto/**"
+      - "telemetry/src/nanopb/**"
+      - ".github/workflows/buf-ci.yml"
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  buf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write # buf-action の PR コメント用
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: bufbuild/buf-action@v1.7.0
+        with:
+          version: "1.74.0"
+          push: false
+          archive: false
+      - uses: actions/setup-python@v7.1.0
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install nanopb generator
+        run: | # buf.gen.yaml が env/bin/protoc-gen-nanopb を参照するため env/ に venv を作る
+          python -m venv env
+          env/bin/pip install -r requirements.txt
+      - name: Check generated code is up to date
+        run: |
+          buf generate
+          git add -N telemetry/src/proto/ # 未追跡の生成ファイルも diff の対象にする
+          git diff --exit-code telemetry/src/proto/
