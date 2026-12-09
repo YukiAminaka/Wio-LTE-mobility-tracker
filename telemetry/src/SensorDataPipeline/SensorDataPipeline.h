@@ -14,7 +14,7 @@
 class SensorDataPipeline {
 public:
     struct Config {
-        size_t cloudQueueSize = 10;   // items in cloud queue (仮の数値、どのくらい必要か検討する)
+        size_t cloudQueueSize = 100;   // items in cloud queue (仮の数値、どのくらい必要か検討する)
         size_t batchSize = 24;        // items per cloud batch
     };
 

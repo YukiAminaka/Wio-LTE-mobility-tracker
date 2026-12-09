@@ -5,9 +5,10 @@
 #include "src/serial_log/SerialLog.h"
 #include "src/SensorDataPipeline/SensorDataPipeline.h"
 #include "src/time_sync/TimeSync.h"
+#include "src/lte_module/LteModule.h"
 
 // ---- Operation Parameters ----
-static constexpr int CLOUD_SEND_DIVISOR = 5;   // 50Hz / 5 = 10Hz cloud send
+static constexpr int CLOUD_SEND_DIVISOR = 10;   // 50Hz / 10 = 5Hz cloud send
 static constexpr unsigned long TIME_RESYNC_INTERVAL_MS = 10UL * 60 * 1000;  // 10 min
 static constexpr unsigned long TIME_RESYNC_RETRY_MS = 10UL * 1000;          // retry after a failed re-sync
 // A PVT older than this means the receiver has stopped streaming; re-syncing to
@@ -15,8 +16,8 @@ static constexpr unsigned long TIME_RESYNC_RETRY_MS = 10UL * 1000;          // r
 static constexpr unsigned long GNSS_PVT_STALE_MS = 1000;
 static constexpr uint8_t GNSS_MIN_SIV = 3;                    // minimum satellites required before proceeding
 static constexpr unsigned long GNSS_FIX_TIMEOUT_MS = 300000;  // 5 min - restart if no fix
-#define INTERVAL        (60000)
-#define RECEIVE_TIMEOUT (10000)
+static constexpr unsigned long CELLULAR_SEND_INTERVAL_MS = 1000;       // 1 Hz
+static constexpr unsigned long CELLULAR_RECONNECT_DELAY_MS = 10UL * 1000;
 
 // ---- Driver Instances ----
 static GNSSDriver gnss;
@@ -28,6 +29,7 @@ static unsigned long dataNumber = 0;
 static SemaphoreHandle_t i2cMutex = NULL;
 
 WioCellular Wio;
+static LteModule lte(Wio);
 
 ////////////////////////////////////////////////////////////////////////////////////////
 // setup
@@ -49,38 +51,32 @@ void setup() {
   // Create shared I2C bus mutex before initializing I2C peripherals (IMU)
   i2cMutex = xSemaphoreCreateMutex();
   if (i2cMutex == NULL) {
-      Serial.println("FATAL: I2C mutex creation failed");
+      LOG_PRINTLN("FATAL: I2C mutex creation failed");
       while (1) { vTaskDelay(pdMS_TO_TICKS(1000)); }
   }
 
-  SerialUSB.println("### I/O Initialize.");
-  Wio.Init();
-
-  Wio.SetDelayFunction([](int milliseconds) {
-    vTaskDelay(pdMS_TO_TICKS(milliseconds));
-  });
-  Wio.SetDoWorkInWaitForAvailableFunction([]() {
-  });
+  LOG_PRINTLN("### I/O Initialize.");
+  lte.init();
 
   // Initialize GNSS
   GNSSDriver::Config gnssConfig;
   gnssConfig.minSIV = GNSS_MIN_SIV;
   if (!gnss.begin(gnssConfig)) {
-      Serial.println("FATAL: GNSS init failed");
+      LOG_PRINTLN("FATAL: GNSS init failed");
       while (1) { vTaskDelay(pdMS_TO_TICKS(1000)); }
   }
 
   // Initialize IMU with shared I2C mutex
   if (!imu.begin(IMUDriver::Config{}, i2cMutex)) {
-      Serial.println("FATAL: IMU init failed");
+      LOG_PRINTLN("FATAL: IMU init failed");
       while (1) { vTaskDelay(pdMS_TO_TICKS(1000)); }
   }
 
   // Wait for GNSS satellite fix (>= GNSS_MIN_SIV satellites) and valid time.
   // Block here until fix is acquired; restart if timeout expires.
-  Serial.printf("Waiting for GNSS fix (>= %u satellites)...\n", GNSS_MIN_SIV);
+  LOG_PRINTF("Waiting for GNSS fix (>= %u satellites)...\n", GNSS_MIN_SIV);
   if (!gnss.waitForValidTime(GNSS_FIX_TIMEOUT_MS)) {
-      Serial.println("FATAL: GNSS fix not acquired within timeout, restarting");
+      LOG_PRINTLN("FATAL: GNSS fix not acquired within timeout, restarting");
       NVIC_SystemReset();
   }
 
@@ -91,21 +87,21 @@ void setup() {
   }
   LOG_PRINTLN("Time synced from GNSS");
 
-  // Initialize data pipeline (PSRAM-backed queues)
+  // Initialize data pipeline
   SensorDataPipeline::Config pipeConfig;
   if (!pipeline.begin(pipeConfig)) {
-      Serial.println("FATAL: Pipeline init failed");
+      LOG_PRINTLN("FATAL: Pipeline init failed");
       NVIC_SystemReset();
   }
 
-  SerialUSB.println("### Start tasks.");
+  LOG_PRINTLN("### Start tasks.");
   // GNSS runs above IMU: its loop is short, but it must not be held off long
   // enough for the 64-byte UART buffer to overflow.
   xTaskCreate(getGnssTask, nullptr, 8192 / 4, nullptr, 3, nullptr);
   xTaskCreate(getImuTask, nullptr, 8192 / 4, nullptr, 2, nullptr);
   xTaskCreate(CellularTask, nullptr, 8192 / 4, nullptr, 1, nullptr);
 
-  SerialUSB.println("### Setup completed.");
+  LOG_PRINTLN("### Setup completed.");
   vTaskStartScheduler();
   for (;;) __asm__("wfi");
 }
@@ -130,7 +126,7 @@ void getImuTask(void* pvParameters) {
 
         GNSSData gnssData = gnss.getData();  // thread-safe
 
-        // Push to cloud queue (every 10th cycle @ 20Hz)
+        // Push to cloud queue
         if (dataNumber % CLOUD_SEND_DIVISOR == 0) {
             telemetry_v1_Telemetry record = telemetry_v1_Telemetry_init_zero;
             record.sequence     = (uint32_t)dataNumber;
@@ -190,71 +186,32 @@ void getGnssTask(void* pvParameters) {
 ////////////////////////////////////////////////////////////////////////////////////////
 // CellularTask
 
+// Sends {"uptime":N} once per second over a UDP socket that stays open.
+// Connection setup and recovery live in LteModule; this task only decides
+// what to send and when.
 void CellularTask(void* pvParameters) {
-  SerialUSB.println("### Power supply ON.");
-  Wio.PowerSupplyCellular(true);
-  delay(500);
+    const TickType_t xFrequency = pdMS_TO_TICKS(CELLULAR_SEND_INTERVAL_MS);
+    TickType_t xLastWakeTime = xTaskGetTickCount();
 
-  SerialUSB.println("### Turn on or reset.");
-  if (!Wio.TurnOnOrReset()) {
-    SerialUSB.println("### ERROR! ###");
-    vTaskDelete(nullptr);
-  }
+    while (true) {
+        if (!lte.isConnected()) {
+            if (!lte.connect()) {
+                LOG_PRINTF("LTE: connect failed, retry in %lu s\n", CELLULAR_RECONNECT_DELAY_MS / 1000);
+                vTaskDelay(pdMS_TO_TICKS(CELLULAR_RECONNECT_DELAY_MS));
+                continue;
+            }
+            // Don't burst to catch up on the ticks spent connecting.
+            xLastWakeTime = xTaskGetTickCount();
+        }
 
-  SerialUSB.println("### Connecting to \"soracom.io\".");
-  if (!Wio.Activate("soracom.io", "sora", "sora")) {
-    SerialUSB.println("### ERROR! ###");
-    vTaskDelete(nullptr);
-  }
+        char data[32];
+        snprintf(data, sizeof(data), "{\"uptime\":%lu}", millis() / 1000);
+        if (lte.send(data)) {
+            LOG_PRINTF("LTE: sent %s\n", data);
+        }
 
-  while (true) {
-    int connectId = -1;
-    
-    char data[100];
-    snprintf(data, sizeof(data), "{\"uptime\":%lu}", millis() / 1000);
-  
-    SerialUSB.println("### Open.");
-    connectId = Wio.SocketOpen("harvest.soracom.io", 8514, WIOLTE_UDP);
-    if (connectId < 0) {
-      SerialUSB.println("### ERROR! ###");
-      goto err;
+        vTaskDelayUntil(&xLastWakeTime, xFrequency);
     }
-  
-    SerialUSB.println("### Send.");
-    SerialUSB.print("Send:");
-    SerialUSB.print(data);
-    SerialUSB.println();
-    if (!Wio.SocketSend(connectId, data)) {
-      SerialUSB.println("### ERROR! ###");
-      goto err;
-    }
-  
-    SerialUSB.println("### Receive.");
-    int length;
-    length = Wio.SocketReceive(connectId, data, sizeof (data), RECEIVE_TIMEOUT);
-    if (length < 0) {
-      SerialUSB.println("### ERROR! ###");
-      goto err;
-    }
-    if (length == 0) {
-      SerialUSB.println("### RECEIVE TIMEOUT! ###");
-      goto err;
-    }
-    SerialUSB.print("Receive:");
-    SerialUSB.print(data);
-    SerialUSB.println("");
-  
-err:
-    if (connectId >= 0) {
-      SerialUSB.println("### Close.");
-      if (!Wio.SocketClose(connectId)) {
-        SerialUSB.println("### ERROR! ###");
-        goto err;
-      }
-    }
-
-    vTaskDelay(pdMS_TO_TICKS(INTERVAL));
-  }
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
