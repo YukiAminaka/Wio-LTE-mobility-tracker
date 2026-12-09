@@ -1,8 +1,8 @@
-#include "IMUDriver.h"
+#include "Imu.h"
 #include <Wire.h>
 #include "SparkFun_BMI270_Arduino_Library.h"
 #include <Arduino.h>
-#include <SerialLog.h>
+#include "../serial_log/SerialLog.h"
 
 static BMI270 imu_;
 
@@ -52,20 +52,20 @@ bool IMUDriver::update() {
     imu_.getSensorData();
     if (i2cMutex_) xSemaphoreGive(i2cMutex_);
 
-    taskENTER_CRITICAL(&mutex_);
+    taskENTER_CRITICAL();
     data_.accelX = imu_.data.accelX;
     data_.accelY = imu_.data.accelY;
     data_.accelZ = imu_.data.accelZ;
     data_.gyroX = imu_.data.gyroX;
     data_.gyroY = imu_.data.gyroY;
     data_.gyroZ = imu_.data.gyroZ;
-    taskEXIT_CRITICAL(&mutex_);
+    taskEXIT_CRITICAL();
     return true;
 }
 
 IMUData IMUDriver::getData() const {
-    taskENTER_CRITICAL(&mutex_);
+    taskENTER_CRITICAL();
     IMUData copy = data_;
-    taskEXIT_CRITICAL(&mutex_);
+    taskEXIT_CRITICAL();
     return copy;
 }
