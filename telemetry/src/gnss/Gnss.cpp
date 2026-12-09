@@ -12,6 +12,7 @@ static GNSSTime time_ = {};
 
 // Auto PVT callback - called by checkCallbacks() when new NAV-PVT arrives
 static void pvtCallback(UBX_NAV_PVT_data_t *pvt) {
+    const uint32_t rxMillis = millis();
     taskENTER_CRITICAL();
     data_.lat_e7    = pvt->lat;     // u-blox UBX: 1e-7 deg, stored as-is
     data_.lon_e7    = pvt->lon;
@@ -27,6 +28,7 @@ static void pvtCallback(UBX_NAV_PVT_data_t *pvt) {
     time_.second    = pvt->sec;
     time_.millisecond = pvt->iTOW % 1000;  // matches getMillisecond() implementation
     time_.valid     = pvt->valid.bits.validDate && pvt->valid.bits.validTime;
+    time_.rxMillis  = rxMillis;
     taskEXIT_CRITICAL();
 }
 
@@ -86,10 +88,14 @@ GNSSTime GNSSDriver::getTime() const {
 }
 
 bool GNSSDriver::waitForValidTime(unsigned long timeoutMs) {
-    unsigned long start = millis();
+    // The UART RX buffer (SERIAL_RX_BUFFER_SIZE = 64 on the SeeedJP core) is
+    // smaller than one NAV-PVT frame (108 bytes), so the port has to be drained
+    // every few ms or frames are truncated and never parse. Only the progress
+    // log follows pollIntervalMs.
+    const unsigned long start = millis();
+    unsigned long lastLog = start;
     while (millis() - start < timeoutMs) {
-        gnss_.checkUblox();
-        gnss_.checkCallbacks();
+        update();
 
         GNSSTime t = getTime();
         GNSSData d = getData();
@@ -98,8 +104,11 @@ bool GNSSDriver::waitForValidTime(unsigned long timeoutMs) {
             return true;
         }
 
-        LOG_PRINTF("GNSSDriver: waiting for time... SIV: %u\n", d.siv);
-        delay(config_.pollIntervalMs);
+        if (millis() - lastLog >= config_.pollIntervalMs) {
+            LOG_PRINTF("GNSSDriver: waiting for time... SIV: %u\n", d.siv);
+            lastLog = millis();
+        }
+        delay(UART_DRAIN_INTERVAL_MS);
     }
     return false;
 }

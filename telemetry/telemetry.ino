@@ -4,10 +4,15 @@
 #include "src/imu/Imu.h"
 #include "src/serial_log/SerialLog.h"
 #include "src/SensorDataPipeline/SensorDataPipeline.h"
+#include "src/time_sync/TimeSync.h"
 
 // ---- Operation Parameters ----
 static constexpr int CLOUD_SEND_DIVISOR = 5;   // 50Hz / 5 = 10Hz cloud send
 static constexpr unsigned long TIME_RESYNC_INTERVAL_MS = 10UL * 60 * 1000;  // 10 min
+static constexpr unsigned long TIME_RESYNC_RETRY_MS = 10UL * 1000;          // retry after a failed re-sync
+// A PVT older than this means the receiver has stopped streaming; re-syncing to
+// it would only re-apply the anchor we already have.
+static constexpr unsigned long GNSS_PVT_STALE_MS = 1000;
 static constexpr uint8_t GNSS_MIN_SIV = 3;                    // minimum satellites required before proceeding
 static constexpr unsigned long GNSS_FIX_TIMEOUT_MS = 300000;  // 5 min - restart if no fix
 #define INTERVAL        (60000)
@@ -20,8 +25,6 @@ static SensorDataPipeline pipeline;
 
 // ---- State ----
 static unsigned long dataNumber = 0;
-static uint64_t baseEpochMs = 0;
-static unsigned long baseMillis = 0;
 static SemaphoreHandle_t i2cMutex = NULL;
 
 WioCellular Wio;
@@ -81,6 +84,13 @@ void setup() {
       NVIC_SystemReset();
   }
 
+  // Anchor the time base before any task produces a timestamp.
+  if (!TimeSync::syncFromGnss(gnss.getTime())) {
+      LOG_PRINTLN("FATAL: initial time sync from GNSS failed, restarting");
+      NVIC_SystemReset();
+  }
+  LOG_PRINTLN("Time synced from GNSS");
+
   // Initialize data pipeline (PSRAM-backed queues)
   SensorDataPipeline::Config pipeConfig;
   if (!pipeline.begin(pipeConfig)) {
@@ -89,6 +99,9 @@ void setup() {
   }
 
   SerialUSB.println("### Start tasks.");
+  // GNSS runs above IMU: its loop is short, but it must not be held off long
+  // enough for the 64-byte UART buffer to overflow.
+  xTaskCreate(getGnssTask, nullptr, 8192 / 4, nullptr, 3, nullptr);
   xTaskCreate(getImuTask, nullptr, 8192 / 4, nullptr, 2, nullptr);
   xTaskCreate(CellularTask, nullptr, 8192 / 4, nullptr, 1, nullptr);
 
@@ -98,18 +111,6 @@ void setup() {
 }
 
 void loop() {
-}
-
-// Convert UTC date/time to Unix epoch (seconds since 1970-01-01 00:00:00 UTC).
-// Pure arithmetic, no timezone dependency (unlike mktime which uses TZ setting).
-static time_t utcToEpoch(int y, int m, int d, int h, int min, int sec) {
-    if (m <= 2) { y--; m += 12; }
-    int era = (y >= 0 ? y : y - 399) / 400;
-    unsigned yoe = (unsigned)(y - era * 400);
-    unsigned doy = (153 * (m - 3) + 2) / 5 + d - 1;
-    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    long days = (long)era * 146097L + (long)doe - 719468L;
-    return days * 86400L + h * 3600L + min * 60L + sec;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -122,17 +123,10 @@ void getImuTask(void* pvParameters) {
         IMUData imuData = {};
         
         imu.update();
+        const uint32_t sampleMillis = millis();  // as close to the I2C read as possible
         imuData = imu.getData();
 
-        uint64_t localBaseEpoch;
-        unsigned long localBaseMillis;
-        taskENTER_CRITICAL();
-        localBaseEpoch = baseEpochMs;
-        localBaseMillis = baseMillis;
-        taskEXIT_CRITICAL();
-
-        unsigned long currentMillis = millis();
-        uint64_t currentEpochMs = localBaseEpoch + (currentMillis - localBaseMillis);
+        const uint64_t currentEpochMs = TimeSync::toEpochMs(sampleMillis);
 
         GNSSData gnssData = gnss.getData();  // thread-safe
 
@@ -155,6 +149,40 @@ void getImuTask(void* pvParameters) {
         
 
         dataNumber++;
+        vTaskDelayUntil(&xLastWakeTime, xFrequency);
+    }
+}
+
+// ---- Task: GNSS reception + time re-sync ----
+// Polls the UART far faster than the 20 Hz solution rate: the job here is to
+// drain the 64-byte RX buffer before it overflows, not to sample at 20 Hz.
+// Parsed NAV-PVT data is published through gnss.getData()/getTime().
+void getGnssTask(void* pvParameters) {
+    const TickType_t xFrequency = pdMS_TO_TICKS(GNSSDriver::UART_DRAIN_INTERVAL_MS);
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    unsigned long lastResyncMs = millis();  // setup() has just synced
+    unsigned long resyncAfterMs = TIME_RESYNC_INTERVAL_MS;
+
+    while (1) {
+        gnss.update();
+
+        if (millis() - lastResyncMs >= resyncAfterMs) {
+            const GNSSTime t = gnss.getTime();
+            const bool fresh = (millis() - t.rxMillis) <= GNSS_PVT_STALE_MS;
+            int32_t correctionMs = 0;
+
+            if (fresh && TimeSync::syncFromGnss(t, &correctionMs)) {
+                LOG_PRINTF("Time re-synced from GNSS (correction %ld ms)\n", (long)correctionMs);
+                resyncAfterMs = TIME_RESYNC_INTERVAL_MS;
+            } else {
+                // Keep running on millis() from the last anchor; just try again soon.
+                LOG_PRINTF("WARNING: GNSS time %s, keeping previous time base\n",
+                           fresh ? "invalid" : "stale");
+                resyncAfterMs = TIME_RESYNC_RETRY_MS;
+            }
+            lastResyncMs = millis();
+        }
+
         vTaskDelayUntil(&xLastWakeTime, xFrequency);
     }
 }

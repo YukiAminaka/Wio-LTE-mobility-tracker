@@ -22,10 +22,20 @@ struct GNSSTime {
     uint8_t second;
     uint16_t millisecond;  // 0-999, from UBX NAV-PVT nano field
     bool valid;
+    // millis() when this NAV-PVT was handed to us. The UTC fields above are the
+    // epoch the receiver solved for, which is already in the past by the time we
+    // read them; pairing them with this instead of a later millis() keeps the
+    // UART transfer and our own polling delay out of the time base.
+    uint32_t rxMillis;
 };
 
 class GNSSDriver {
 public:
+    /// Upper bound on the gap between update() calls. At 38400 baud the 64-byte
+    /// UART RX buffer fills in ~17 ms, so anything that drives update() (the
+    /// GNSS task, waitForValidTime) has to come back well inside that.
+    static constexpr unsigned long UART_DRAIN_INTERVAL_MS = 5;
+
     struct Config {
         uint32_t baudRate = 38400;
         uint16_t measurementRateMs = 50;  // 20Hz
