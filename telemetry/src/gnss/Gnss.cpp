@@ -6,17 +6,19 @@
 static SFE_UBLOX_GNSS_SERIAL gnss_; // シリアル通信でu-blox GNSSモジュールと通信するためのオブジェクト
 
 // Shared state (protected by mutex_)
-static portMUX_TYPE mutex_ = portMUX_INITIALIZER_UNLOCKED;
+// static portMUX_TYPE mutex_ = portMUX_INITIALIZER_UNLOCKED;
 static GNSSData data_ = {};
 static GNSSTime time_ = {};
 
 // Auto PVT callback - called by checkCallbacks() when new NAV-PVT arrives
 static void pvtCallback(UBX_NAV_PVT_data_t *pvt) {
-    taskENTER_CRITICAL(&mutex_);
+    taskENTER_CRITICAL();
     data_.lat_e7    = pvt->lat;     // u-blox UBX: 1e-7 deg, stored as-is
     data_.lon_e7    = pvt->lon;
     data_.altitude  = pvt->height;  // mm above ellipsoid (matches former getAltitude())
     data_.siv       = pvt->numSV;
+    data_.speed     = pvt->gSpeed;                  // mm/s
+    data_.fixOk     = pvt->flags.bits.gnssFixOK;
     time_.year      = pvt->year;
     time_.month     = pvt->month;
     time_.day       = pvt->day;
@@ -25,7 +27,7 @@ static void pvtCallback(UBX_NAV_PVT_data_t *pvt) {
     time_.second    = pvt->sec;
     time_.millisecond = pvt->iTOW % 1000;  // matches getMillisecond() implementation
     time_.valid     = pvt->valid.bits.validDate && pvt->valid.bits.validTime;
-    taskEXIT_CRITICAL(&mutex_);
+    taskEXIT_CRITICAL();
 }
 
 bool GNSSDriver::begin(const Config& config) {
@@ -69,17 +71,17 @@ void GNSSDriver::update() {
 
 GNSSData GNSSDriver::getData() const {
     GNSSData d;
-    taskENTER_CRITICAL(&mutex_);
+    taskENTER_CRITICAL();
     d = data_;
-    taskEXIT_CRITICAL(&mutex_);
+    taskEXIT_CRITICAL();
     return d;
 }
 
 GNSSTime GNSSDriver::getTime() const {
     GNSSTime t;
-    taskENTER_CRITICAL(&mutex_);
+    taskENTER_CRITICAL();
     t = time_;
-    taskEXIT_CRITICAL(&mutex_);
+    taskEXIT_CRITICAL();
     return t;
 }
 

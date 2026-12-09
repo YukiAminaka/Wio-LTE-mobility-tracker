@@ -6,6 +6,11 @@ struct GNSSData {
     int32_t lon_e7;   // Longitude [deg * 1e7] (raw UBX value, no rounding)
     long altitude;    // mm
     uint8_t siv;      // Number of satellites in view
+    int32_t speed;   // ground speed, mm/s
+    // NAV-PVT's own verdict on the fix (flags.bits.gnssFixOK). siv alone is not
+    // it: satellites can be in view without a usable fix, and a reader that
+    // trusts speed has to know when speed means nothing.
+    bool fixOk;
 };
 
 struct GNSSTime {
