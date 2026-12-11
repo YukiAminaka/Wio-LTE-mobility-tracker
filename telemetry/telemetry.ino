@@ -58,6 +58,11 @@ void setup() {
   LOG_PRINTLN("### I/O Initialize.");
   lte.init();
 
+  // Grove connectors (UART: GNSS, I2C: IMU) are unpowered until this is called.
+  LOG_PRINTLN("### Power supply ON (Grove).");
+  Wio.PowerSupplyGrove(true);
+  delay(500);
+
   // Initialize GNSS
   GNSSDriver::Config gnssConfig;
   gnssConfig.minSIV = GNSS_MIN_SIV;
