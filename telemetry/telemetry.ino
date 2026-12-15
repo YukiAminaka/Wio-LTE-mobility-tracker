@@ -1,5 +1,6 @@
 #include <WioLTEforArduino.h>
 #include <STM32FreeRTOS.h>
+#include "src/nanopb/pb_encode.h"
 #include "src/gnss/Gnss.h"
 #include "src/imu/Imu.h"
 #include "src/serial_log/SerialLog.h"
@@ -8,7 +9,7 @@
 #include "src/lte_module/LteModule.h"
 
 // ---- Operation Parameters ----
-static constexpr int CLOUD_SEND_DIVISOR = 10;   // 50Hz / 10 = 5Hz cloud send
+static constexpr int CLOUD_SEND_DIVISOR = 50;   // 50Hz / 50 = 1Hz cloud send
 static constexpr unsigned long TIME_RESYNC_INTERVAL_MS = 10UL * 60 * 1000;  // 10 min
 static constexpr unsigned long TIME_RESYNC_RETRY_MS = 10UL * 1000;          // retry after a failed re-sync
 // A PVT older than this means the receiver has stopped streaming; re-syncing to
@@ -16,8 +17,10 @@ static constexpr unsigned long TIME_RESYNC_RETRY_MS = 10UL * 1000;          // r
 static constexpr unsigned long GNSS_PVT_STALE_MS = 1000;
 static constexpr uint8_t GNSS_MIN_SIV = 3;                    // minimum satellites required before proceeding
 static constexpr unsigned long GNSS_FIX_TIMEOUT_MS = 300000;  // 5 min - restart if no fix
-static constexpr unsigned long CELLULAR_SEND_INTERVAL_MS = 1000;       // 1 Hz
 static constexpr unsigned long CELLULAR_RECONNECT_DELAY_MS = 10UL * 1000;
+// How long CellularTask blocks on an empty queue before re-checking the link.
+// Records arrive at 1 Hz, so this only expires if the producer has stalled.
+static constexpr unsigned long CELLULAR_QUEUE_WAIT_MS = 5000;
 
 // ---- Driver Instances ----
 static GNSSDriver gnss;
@@ -25,7 +28,8 @@ static IMUDriver imu;
 static SensorDataPipeline pipeline;
 
 // ---- State ----
-static unsigned long dataNumber = 0;
+static unsigned long dataNumber = 0;      // IMU samples taken (50 Hz)
+static uint32_t cloudSequence = 0;        // records queued for the cloud (telemetry.sequence)
 static SemaphoreHandle_t i2cMutex = NULL;
 
 WioCellular Wio;
@@ -114,8 +118,7 @@ void setup() {
 void loop() {
 }
 
-////////////////////////////////////////////////////////////////////////////////////////
-// 
+// ---- Task: IMU + Queue Push ----
 void getImuTask(void* pvParameters) {
     const TickType_t xFrequency = pdMS_TO_TICKS(20);  // 20ms = 50Hz
     TickType_t xLastWakeTime = xTaskGetTickCount();
@@ -134,16 +137,17 @@ void getImuTask(void* pvParameters) {
         // Push to cloud queue
         if (dataNumber % CLOUD_SEND_DIVISOR == 0) {
             telemetry_v1_Telemetry record = telemetry_v1_Telemetry_init_zero;
-            record.sequence     = (uint32_t)dataNumber;
+            record.sequence     = cloudSequence++;
             record.timestamp_ms = currentEpochMs;
             record.lat_e7       = gnssData.lat_e7;   // u-blox の整数値をそのまま使う
             record.lon_e7       = gnssData.lon_e7;
             record.siv          = gnssData.siv;
-            // TODO: IMU の acc/gyro から姿勢・方位を、GNSS から速度を求めて設定する
+            // gSpeed は fix が無いと意味を持たないので 0 にする
+            record.speed        = gnssData.fixOk ? gnssData.speed / 1000.0f : 0.0f;  // mm/s -> m/s
+            // TODO: IMU の acc/gyro から姿勢・方位を求めて設定する
             record.roll         = 0.0f;
             record.pitch        = 0.0f;
             record.heading      = 0.0f;
-            record.speed        = 0.0f;
 
             pipeline.pushCloudData(record);
         }
@@ -188,15 +192,14 @@ void getGnssTask(void* pvParameters) {
     }
 }
 
-////////////////////////////////////////////////////////////////////////////////////////
-// CellularTask
-
-// Sends {"uptime":N} once per second over a UDP socket that stays open.
-// Connection setup and recovery live in LteModule; this task only decides
-// what to send and when.
+// ---- Task: Cellular Data Transmission ----
+// Takes telemetry records off the pipeline queue, encodes them as protobuf and
+// sends one UDP datagram per record to SORACOM Harvest. The send rate follows
+// the producer (getImuTask, 1 Hz); while the link is down records stay in the
+// queue and are flushed after reconnecting.
+// Connection setup and recovery live in LteModule.
 void CellularTask(void* pvParameters) {
-    const TickType_t xFrequency = pdMS_TO_TICKS(CELLULAR_SEND_INTERVAL_MS);
-    TickType_t xLastWakeTime = xTaskGetTickCount();
+    uint8_t buffer[telemetry_v1_Telemetry_size];
 
     while (true) {
         if (!lte.isConnected()) {
@@ -205,17 +208,27 @@ void CellularTask(void* pvParameters) {
                 vTaskDelay(pdMS_TO_TICKS(CELLULAR_RECONNECT_DELAY_MS));
                 continue;
             }
-            // Don't burst to catch up on the ticks spent connecting.
-            xLastWakeTime = xTaskGetTickCount();
         }
 
-        char data[32];
-        snprintf(data, sizeof(data), "{\"uptime\":%lu}", millis() / 1000);
-        if (lte.send(data)) {
-            LOG_PRINTF("LTE: sent %s\n", data);
+        // Block until a record arrives. Polling with a 0 timeout would spin this
+        // task and starve the idle task.
+        telemetry_v1_Telemetry record = telemetry_v1_Telemetry_init_zero;
+        if (!pipeline.popCloudData(record, pdMS_TO_TICKS(CELLULAR_QUEUE_WAIT_MS))) continue;
+
+        pb_ostream_t stream = pb_ostream_from_buffer(buffer, sizeof(buffer));
+        if (!pb_encode(&stream, telemetry_v1_Telemetry_fields, &record)) {
+            LOG_PRINTF("LTE: encode failed (seq %lu): %s\n",
+                       (unsigned long)record.sequence, PB_GET_ERROR(&stream));
+            continue;
         }
 
-        vTaskDelayUntil(&xLastWakeTime, xFrequency);
+        // On failure LteModule closes the socket; the next iteration reconnects.
+        // This one record is lost (UDP gives no delivery guarantee anyway).
+        if (lte.send(buffer, stream.bytes_written)) {
+            LOG_PRINTF("LTE: sent seq %lu (%u bytes, %u queued)\n",
+                       (unsigned long)record.sequence, (unsigned)stream.bytes_written,
+                       (unsigned)pipeline.cloudQueueCount());
+        }
     }
 }
 
