@@ -28,10 +28,16 @@ typedef struct _telemetry_v1_Telemetry {
     /* 姿勢角 [deg] */
     float roll;
     float pitch;
-    /* 方位 [deg] */
+    /* 進行方向 [deg]（真北 0、時計回り、0〜360）。GNSS の headMot から得る。
+ 低速時や fix_ok = false の間は信頼できないので、最後に有効だった値を保持する。
+ 一度も有効な値が得られていなければ 0。 */
     float heading;
-    /* 速度 [m/s] */
+    /* 速度 [m/s]。fix_ok = false のときは 0。 */
     float speed;
+    /* 位置・速度が現在の有効な測位かどうか。
+ GNSS が測位有効 (gnssFixOK) と判定し、かつその PVT を直近に受信している場合のみ true。
+ false のとき lat_e7 / lon_e7 は最後に受信した位置（現在位置として扱わないこと）。 */
+    bool fix_ok;
 } telemetry_v1_Telemetry;
 
 
@@ -40,8 +46,8 @@ extern "C" {
 #endif
 
 /* Initializer values for message structs */
-#define telemetry_v1_Telemetry_init_default      {0, 0, 0, 0, 0, 0, 0, 0, 0}
-#define telemetry_v1_Telemetry_init_zero         {0, 0, 0, 0, 0, 0, 0, 0, 0}
+#define telemetry_v1_Telemetry_init_default      {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+#define telemetry_v1_Telemetry_init_zero         {0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
 
 /* Field tags (for use in manual encoding/decoding) */
 #define telemetry_v1_Telemetry_sequence_tag      1
@@ -53,6 +59,7 @@ extern "C" {
 #define telemetry_v1_Telemetry_pitch_tag         7
 #define telemetry_v1_Telemetry_heading_tag       8
 #define telemetry_v1_Telemetry_speed_tag         9
+#define telemetry_v1_Telemetry_fix_ok_tag        10
 
 /* Struct field encoding specification for nanopb */
 #define telemetry_v1_Telemetry_FIELDLIST(X, a) \
@@ -64,7 +71,8 @@ X(a, STATIC,   SINGULAR, UINT32,   siv,               5) \
 X(a, STATIC,   SINGULAR, FLOAT,    roll,              6) \
 X(a, STATIC,   SINGULAR, FLOAT,    pitch,             7) \
 X(a, STATIC,   SINGULAR, FLOAT,    heading,           8) \
-X(a, STATIC,   SINGULAR, FLOAT,    speed,             9)
+X(a, STATIC,   SINGULAR, FLOAT,    speed,             9) \
+X(a, STATIC,   SINGULAR, BOOL,     fix_ok,           10)
 #define telemetry_v1_Telemetry_CALLBACK NULL
 #define telemetry_v1_Telemetry_DEFAULT NULL
 
@@ -75,7 +83,7 @@ extern const pb_msgdesc_t telemetry_v1_Telemetry_msg;
 
 /* Maximum encoded size of messages (where known) */
 #define TELEMETRY_V1_TELEMETRY_PB_H_MAX_SIZE     telemetry_v1_Telemetry_size
-#define telemetry_v1_Telemetry_size              52
+#define telemetry_v1_Telemetry_size              54
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -24,7 +24,9 @@ static void pvtCallback(UBX_NAV_PVT_data_t *pvt) {
     data_.altitude  = pvt->height;  // mm above ellipsoid (matches former getAltitude())
     data_.siv       = pvt->numSV;
     data_.speed     = pvt->gSpeed;                  // mm/s
+    data_.headMot   = pvt->headMot;                 // deg * 1e-5
     data_.fixOk     = pvt->flags.bits.gnssFixOK;
+    data_.rxMillis  = rxMillis;
     time_.year      = pvt->year;
     time_.month     = pvt->month;
     time_.day       = pvt->day;

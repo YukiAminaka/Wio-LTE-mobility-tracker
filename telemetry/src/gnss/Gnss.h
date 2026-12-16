@@ -7,10 +7,15 @@ struct GNSSData {
     long altitude;    // mm
     uint8_t siv;      // Satellites used in the nav solution (NAV-PVT numSV); 0 until the first fix, not "in view"
     int32_t speed;   // ground speed, mm/s
+    int32_t headMot; // heading of motion [deg * 1e-5], 0..360 deg; noisy at low speed
     // NAV-PVT's own verdict on the fix (flags.bits.gnssFixOK). siv alone is not
     // it: satellites can be in view without a usable fix, and a reader that
     // trusts speed has to know when speed means nothing.
     bool fixOk;
+    // millis() when this NAV-PVT arrived. fixOk is the receiver's verdict at
+    // that moment; if the UART stops, fixOk stays true, so readers must also
+    // check this to tell a live fix from the last one received.
+    uint32_t rxMillis;
 };
 
 struct GNSSTime {

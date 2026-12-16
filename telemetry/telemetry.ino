@@ -15,6 +15,8 @@ static constexpr unsigned long TIME_RESYNC_RETRY_MS = 10UL * 1000;          // r
 // A PVT older than this means the receiver has stopped streaming; re-syncing to
 // it would only re-apply the anchor we already have.
 static constexpr unsigned long GNSS_PVT_STALE_MS = 1000;
+// Below this ground speed headMot is mostly noise, so the last heading is kept.
+static constexpr int32_t HEADING_MIN_SPEED_MMPS = 500;  // 0.5 m/s
 static constexpr uint8_t GNSS_MIN_SIV = 3;                    // minimum satellites required before proceeding
 static constexpr unsigned long GNSS_FIX_TIMEOUT_MS = 300000;  // 5 min - restart if no fix
 static constexpr unsigned long CELLULAR_RECONNECT_DELAY_MS = 10UL * 1000;
@@ -122,6 +124,7 @@ void loop() {
 void getImuTask(void* pvParameters) {
     const TickType_t xFrequency = pdMS_TO_TICKS(20);  // 20ms = 50Hz
     TickType_t xLastWakeTime = xTaskGetTickCount();
+    float lastHeadingDeg = 0.0f;  // last heading taken while moving with a live fix
 
     while (1) {
         IMUData imuData = {};
@@ -136,18 +139,32 @@ void getImuTask(void* pvParameters) {
 
         // Push to cloud queue
         if (dataNumber % CLOUD_SEND_DIVISOR == 0) {
+            // fixOk alone is not enough: if the UART stops, the last PVT (and its
+            // fixOk = true) stays in place, so also require it to be recent.
+            const bool pvtFresh = (millis() - gnssData.rxMillis) <= GNSS_PVT_STALE_MS;
+            const bool fixOk = gnssData.fixOk && pvtFresh;
+
+            // headMot is only meaningful while moving with a live fix; otherwise
+            // hold the last good heading so the bike does not spin when stopped.
+            if (fixOk && gnssData.speed >= HEADING_MIN_SPEED_MMPS) {
+                lastHeadingDeg = gnssData.headMot * 1e-5f;  // deg * 1e-5 -> deg
+            }
+
             telemetry_v1_Telemetry record = telemetry_v1_Telemetry_init_zero;
             record.sequence     = cloudSequence++;
             record.timestamp_ms = currentEpochMs;
+            // Without a live fix these are the last received position; fix_ok
+            // tells the receiver not to treat them as current.
             record.lat_e7       = gnssData.lat_e7;   // u-blox の整数値をそのまま使う
             record.lon_e7       = gnssData.lon_e7;
             record.siv          = gnssData.siv;
-            // gSpeed は fix が無いと意味を持たないので 0 にする
-            record.speed        = gnssData.fixOk ? gnssData.speed / 1000.0f : 0.0f;  // mm/s -> m/s
-            // TODO: IMU の acc/gyro から姿勢・方位を求めて設定する
+            record.fix_ok       = fixOk;
+            // gSpeed は有効な fix が無いと意味を持たないので 0 にする
+            record.speed        = fixOk ? gnssData.speed / 1000.0f : 0.0f;  // mm/s -> m/s
+            record.heading      = lastHeadingDeg;
+            // TODO: IMU の acc/gyro から姿勢を求めて設定する
             record.roll         = 0.0f;
             record.pitch        = 0.0f;
-            record.heading      = 0.0f;
 
             pipeline.pushCloudData(record);
         }
