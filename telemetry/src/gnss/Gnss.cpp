@@ -116,7 +116,7 @@ bool GNSSDriver::waitForValidTime(unsigned long timeoutMs) {
         GNSSTime t = getTime();
         GNSSData d = getData();
 
-        if (t.valid && d.siv >= config_.minSIV) {
+        if (t.valid && d.fixOk && d.siv >= config_.minSIV) {
             LOG_PRINTF("GNSSDriver: fix acquired after %lu ms. PVT rx: %lu, fixType: %u, SIV: %u, fixOk: %d\n",
                        millis() - start, (unsigned long)pvtCount_, (unsigned)fixType_, d.siv, (int)d.fixOk);
             return true;

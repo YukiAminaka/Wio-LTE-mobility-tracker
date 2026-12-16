@@ -56,7 +56,7 @@ void setup() {
   i2cMutex = xSemaphoreCreateMutex();
   if (i2cMutex == NULL) {
       LOG_PRINTLN("FATAL: I2C mutex creation failed");
-      while (1) { vTaskDelay(pdMS_TO_TICKS(1000)); }
+      while (1) { delay(1000); }  // scheduler not started yet
   }
 
   LOG_PRINTLN("### I/O Initialize.");
@@ -72,13 +72,13 @@ void setup() {
   gnssConfig.minSIV = GNSS_MIN_SIV;
   if (!gnss.begin(gnssConfig)) {
       LOG_PRINTLN("FATAL: GNSS init failed");
-      while (1) { vTaskDelay(pdMS_TO_TICKS(1000)); }
+      while (1) { delay(1000); }  // scheduler not started yet
   }
 
   // Initialize IMU with shared I2C mutex
   if (!imu.begin(IMUDriver::Config{}, i2cMutex)) {
       LOG_PRINTLN("FATAL: IMU init failed");
-      while (1) { vTaskDelay(pdMS_TO_TICKS(1000)); }
+      while (1) { delay(1000); }  // scheduler not started yet
   }
 
   // Wait for GNSS satellite fix (>= GNSS_MIN_SIV satellites) and valid time.

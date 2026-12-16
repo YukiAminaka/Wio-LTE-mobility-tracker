@@ -26,13 +26,13 @@ BIN := $(BUILD_DIR)/telemetry.ino.bin
 all: build
 
 build:
-	arduino-cli compile --profile $(PROFILE) --build-path $(BUILD_DIR) $(BUILD_PROPERTIES) .
+	arduino-cli compile --profile $(PROFILE) --build-path "$(BUILD_DIR)" $(BUILD_PROPERTIES) .
 
 upload: build
-	dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D $(BIN)
+	dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D "$(BIN)"
 
 monitor:
 	arduino-cli monitor -p $(PORT) --config baudrate=$(BAUDRATE)
 
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf -- "$(BUILD_DIR)"
