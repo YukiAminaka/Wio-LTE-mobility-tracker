@@ -1,12 +1,41 @@
 #include <WioLTEforArduino.h>
 #include <STM32FreeRTOS.h>
+#include "src/nanopb/pb_encode.h"
+#include "src/gnss/Gnss.h"
+#include "src/imu/Imu.h"
+#include "src/serial_log/SerialLog.h"
+#include "src/SensorDataPipeline/SensorDataPipeline.h"
+#include "src/time_sync/TimeSync.h"
+#include "src/lte_module/LteModule.h"
 
-#define LED_VALUE       (10)
+// ---- Operation Parameters ----
+static constexpr int CLOUD_SEND_DIVISOR = 50;   // 50Hz / 50 = 1Hz cloud send
+static constexpr unsigned long TIME_RESYNC_INTERVAL_MS = 10UL * 60 * 1000;  // 10 min
+static constexpr unsigned long TIME_RESYNC_RETRY_MS = 10UL * 1000;          // retry after a failed re-sync
+// A PVT older than this means the receiver has stopped streaming; re-syncing to
+// it would only re-apply the anchor we already have.
+static constexpr unsigned long GNSS_PVT_STALE_MS = 1000;
+// Below this ground speed headMot is mostly noise, so the last heading is kept.
+static constexpr int32_t HEADING_MIN_SPEED_MMPS = 500;  // 0.5 m/s
+static constexpr uint8_t GNSS_MIN_SIV = 3;                    // minimum satellites required before proceeding
+static constexpr unsigned long GNSS_FIX_TIMEOUT_MS = 300000;  // 5 min - restart if no fix
+static constexpr unsigned long CELLULAR_RECONNECT_DELAY_MS = 10UL * 1000;
+// How long CellularTask blocks on an empty queue before re-checking the link.
+// Records arrive at 1 Hz, so this only expires if the producer has stalled.
+static constexpr unsigned long CELLULAR_QUEUE_WAIT_MS = 5000;
 
-#define INTERVAL        (60000)
-#define RECEIVE_TIMEOUT (10000)
+// ---- Driver Instances ----
+static GNSSDriver gnss;
+static IMUDriver imu;
+static SensorDataPipeline pipeline;
+
+// ---- State ----
+static unsigned long dataNumber = 0;      // IMU samples taken (50 Hz)
+static uint32_t cloudSequence = 0;        // records queued for the cloud (telemetry.sequence)
+static SemaphoreHandle_t i2cMutex = NULL;
 
 WioCellular Wio;
+static LteModule lte(Wio);
 
 ////////////////////////////////////////////////////////////////////////////////////////
 // setup
@@ -19,20 +48,71 @@ void setup() {
   SerialUSB.println("");
   SerialUSB.println("--- START ---------------------------------------------------");
 
-  SerialUSB.println("### I/O Initialize.");
-  Wio.Init();
+  SerialLog::init();
+  delay(2000);
 
-  Wio.SetDelayFunction([](int milliseconds) {
-    vTaskDelay(pdMS_TO_TICKS(milliseconds));
-  });
-  Wio.SetDoWorkInWaitForAvailableFunction([]() {
-  });
+  setenv("TZ", "JST-9", 1);
+  tzset();
 
-  SerialUSB.println("### Start tasks.");
-  xTaskCreate(LedTask     , nullptr, 8192 / 4, nullptr, 2, nullptr);
+  // Create shared I2C bus mutex before initializing I2C peripherals (IMU)
+  i2cMutex = xSemaphoreCreateMutex();
+  if (i2cMutex == NULL) {
+      LOG_PRINTLN("FATAL: I2C mutex creation failed");
+      while (1) { delay(1000); }  // scheduler not started yet
+  }
+
+  LOG_PRINTLN("### I/O Initialize.");
+  lte.init();
+
+  // Grove connectors (UART: GNSS, I2C: IMU) are unpowered until this is called.
+  LOG_PRINTLN("### Power supply ON (Grove).");
+  Wio.PowerSupplyGrove(true);
+  delay(500);
+
+  // Initialize GNSS
+  GNSSDriver::Config gnssConfig;
+  gnssConfig.minSIV = GNSS_MIN_SIV;
+  if (!gnss.begin(gnssConfig)) {
+      LOG_PRINTLN("FATAL: GNSS init failed");
+      while (1) { delay(1000); }  // scheduler not started yet
+  }
+
+  // Initialize IMU with shared I2C mutex
+  if (!imu.begin(IMUDriver::Config{}, i2cMutex)) {
+      LOG_PRINTLN("FATAL: IMU init failed");
+      while (1) { delay(1000); }  // scheduler not started yet
+  }
+
+  // Wait for GNSS satellite fix (>= GNSS_MIN_SIV satellites) and valid time.
+  // Block here until fix is acquired; restart if timeout expires.
+  LOG_PRINTF("Waiting for GNSS fix (>= %u satellites)...\n", GNSS_MIN_SIV);
+  if (!gnss.waitForValidTime(GNSS_FIX_TIMEOUT_MS)) {
+      LOG_PRINTLN("FATAL: GNSS fix not acquired within timeout, restarting");
+      NVIC_SystemReset();
+  }
+
+  // Anchor the time base before any task produces a timestamp.
+  if (!TimeSync::syncFromGnss(gnss.getTime())) {
+      LOG_PRINTLN("FATAL: initial time sync from GNSS failed, restarting");
+      NVIC_SystemReset();
+  }
+  LOG_PRINTLN("Time synced from GNSS");
+
+  // Initialize data pipeline
+  SensorDataPipeline::Config pipeConfig;
+  if (!pipeline.begin(pipeConfig)) {
+      LOG_PRINTLN("FATAL: Pipeline init failed");
+      NVIC_SystemReset();
+  }
+
+  LOG_PRINTLN("### Start tasks.");
+  // GNSS runs above IMU: its loop is short, but it must not be held off long
+  // enough for the 64-byte UART buffer to overflow.
+  xTaskCreate(getGnssTask, nullptr, 8192 / 4, nullptr, 3, nullptr);
+  xTaskCreate(getImuTask, nullptr, 8192 / 4, nullptr, 2, nullptr);
   xTaskCreate(CellularTask, nullptr, 8192 / 4, nullptr, 1, nullptr);
 
-  SerialUSB.println("### Setup completed.");
+  LOG_PRINTLN("### Setup completed.");
   vTaskStartScheduler();
   for (;;) __asm__("wfi");
 }
@@ -40,125 +120,133 @@ void setup() {
 void loop() {
 }
 
-////////////////////////////////////////////////////////////////////////////////////////
-// LedTask
+// ---- Task: IMU + Queue Push ----
+void getImuTask(void* pvParameters) {
+    const TickType_t xFrequency = pdMS_TO_TICKS(20);  // 20ms = 50Hz
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    float lastHeadingDeg = 0.0f;  // last heading taken while moving with a live fix
 
-void LedTask(void* arg) {
-  int hue = 0;
-  
-  while (true) {
-    int r;
-    int g;
-    int b;
-    
-    if (hue < 60) {
-      r = LED_VALUE;
-      g = hue * LED_VALUE / 60;
-      b = 0;
+    while (1) {
+        IMUData imuData = {};
+        
+        imu.update();
+        const uint32_t sampleMillis = millis();  // as close to the I2C read as possible
+        imuData = imu.getData();
+
+        const uint64_t currentEpochMs = TimeSync::toEpochMs(sampleMillis);
+
+        GNSSData gnssData = gnss.getData();  // thread-safe
+
+        // Push to cloud queue
+        if (dataNumber % CLOUD_SEND_DIVISOR == 0) {
+            // fixOk alone is not enough: if the UART stops, the last PVT (and its
+            // fixOk = true) stays in place, so also require it to be recent.
+            const bool pvtFresh = (millis() - gnssData.rxMillis) <= GNSS_PVT_STALE_MS;
+            const bool fixOk = gnssData.fixOk && pvtFresh;
+
+            // headMot is only meaningful while moving with a live fix; otherwise
+            // hold the last good heading so the bike does not spin when stopped.
+            if (fixOk && gnssData.speed >= HEADING_MIN_SPEED_MMPS) {
+                lastHeadingDeg = gnssData.headMot * 1e-5f;  // deg * 1e-5 -> deg
+            }
+
+            telemetry_v1_Telemetry record = telemetry_v1_Telemetry_init_zero;
+            record.sequence     = cloudSequence++;
+            record.timestamp_ms = currentEpochMs;
+            // Without a live fix these are the last received position; fix_ok
+            // tells the receiver not to treat them as current.
+            record.lat_e7       = gnssData.lat_e7;   // u-blox の整数値をそのまま使う
+            record.lon_e7       = gnssData.lon_e7;
+            record.siv          = gnssData.siv;
+            record.fix_ok       = fixOk;
+            // gSpeed は有効な fix が無いと意味を持たないので 0 にする
+            record.speed        = fixOk ? gnssData.speed / 1000.0f : 0.0f;  // mm/s -> m/s
+            record.heading      = lastHeadingDeg;
+            // TODO: IMU の acc/gyro から姿勢を求めて設定する
+            record.roll         = 0.0f;
+            record.pitch        = 0.0f;
+
+            pipeline.pushCloudData(record);
+        }
+        
+
+        dataNumber++;
+        vTaskDelayUntil(&xLastWakeTime, xFrequency);
     }
-    else if (hue < 120) {
-      r = (120 - hue) * LED_VALUE / 60;
-      g = LED_VALUE;
-      b = 0;
-    }
-    else if (hue < 180) {
-      r = 0;
-      g = LED_VALUE;
-      b = (hue - 120) * LED_VALUE / 60;
-    }
-    else if (hue < 240) {
-      r = 0;
-      g = (240 - hue) * LED_VALUE / 60;
-      b = LED_VALUE;
-    }
-    else if (hue < 300) {
-      r = (hue - 240) * LED_VALUE / 60;
-      g = 0;
-      b = LED_VALUE;
-    }
-    else {
-      r = LED_VALUE;
-      g = 0;
-      b = (360 - hue) * LED_VALUE / 60;
-    }
-    
-    Wio.LedSetRGB(r, g, b);
-  
-    hue += 10;
-    if (hue >= 360) hue = 0;
-    
-    vTaskDelay(pdMS_TO_TICKS(50));
-  }
 }
 
-////////////////////////////////////////////////////////////////////////////////////////
-// CellularTask
+// ---- Task: GNSS reception + time re-sync ----
+// Polls the UART far faster than the 20 Hz solution rate: the job here is to
+// drain the 64-byte RX buffer before it overflows, not to sample at 20 Hz.
+// Parsed NAV-PVT data is published through gnss.getData()/getTime().
+void getGnssTask(void* pvParameters) {
+    const TickType_t xFrequency = pdMS_TO_TICKS(GNSSDriver::UART_DRAIN_INTERVAL_MS);
+    TickType_t xLastWakeTime = xTaskGetTickCount();
+    unsigned long lastResyncMs = millis();  // setup() has just synced
+    unsigned long resyncAfterMs = TIME_RESYNC_INTERVAL_MS;
 
-void CellularTask(void* arg) {
-  SerialUSB.println("### Power supply ON.");
-  Wio.PowerSupplyCellular(true);
-  delay(500);
+    while (1) {
+        gnss.update();
 
-  SerialUSB.println("### Turn on or reset.");
-  if (!Wio.TurnOnOrReset()) {
-    SerialUSB.println("### ERROR! ###");
-    vTaskDelete(nullptr);
-  }
+        if (millis() - lastResyncMs >= resyncAfterMs) {
+            const GNSSTime t = gnss.getTime();
+            const bool fresh = (millis() - t.rxMillis) <= GNSS_PVT_STALE_MS;
+            int32_t correctionMs = 0;
 
-  SerialUSB.println("### Connecting to \"soracom.io\".");
-  if (!Wio.Activate("soracom.io", "sora", "sora")) {
-    SerialUSB.println("### ERROR! ###");
-    vTaskDelete(nullptr);
-  }
+            if (fresh && TimeSync::syncFromGnss(t, &correctionMs)) {
+                LOG_PRINTF("Time re-synced from GNSS (correction %ld ms)\n", (long)correctionMs);
+                resyncAfterMs = TIME_RESYNC_INTERVAL_MS;
+            } else {
+                // Keep running on millis() from the last anchor; just try again soon.
+                LOG_PRINTF("WARNING: GNSS time %s, keeping previous time base\n",
+                           fresh ? "invalid" : "stale");
+                resyncAfterMs = TIME_RESYNC_RETRY_MS;
+            }
+            lastResyncMs = millis();
+        }
 
-  while (true) {
-    int connectId = -1;
-    
-    char data[100];
-    snprintf(data, sizeof(data), "{\"uptime\":%lu}", millis() / 1000);
-  
-    SerialUSB.println("### Open.");
-    connectId = Wio.SocketOpen("harvest.soracom.io", 8514, WIOLTE_UDP);
-    if (connectId < 0) {
-      SerialUSB.println("### ERROR! ###");
-      goto err;
+        vTaskDelayUntil(&xLastWakeTime, xFrequency);
     }
-  
-    SerialUSB.println("### Send.");
-    SerialUSB.print("Send:");
-    SerialUSB.print(data);
-    SerialUSB.println();
-    if (!Wio.SocketSend(connectId, data)) {
-      SerialUSB.println("### ERROR! ###");
-      goto err;
-    }
-  
-    SerialUSB.println("### Receive.");
-    int length;
-    length = Wio.SocketReceive(connectId, data, sizeof (data), RECEIVE_TIMEOUT);
-    if (length < 0) {
-      SerialUSB.println("### ERROR! ###");
-      goto err;
-    }
-    if (length == 0) {
-      SerialUSB.println("### RECEIVE TIMEOUT! ###");
-      goto err;
-    }
-    SerialUSB.print("Receive:");
-    SerialUSB.print(data);
-    SerialUSB.println("");
-  
-err:
-    if (connectId >= 0) {
-      SerialUSB.println("### Close.");
-      if (!Wio.SocketClose(connectId)) {
-        SerialUSB.println("### ERROR! ###");
-        goto err;
-      }
-    }
+}
 
-    vTaskDelay(pdMS_TO_TICKS(INTERVAL));
-  }
+// ---- Task: Cellular Data Transmission ----
+// Takes telemetry records off the pipeline queue, encodes them as protobuf and
+// sends one UDP datagram per record to SORACOM Harvest. The send rate follows
+// the producer (getImuTask, 1 Hz); while the link is down records stay in the
+// queue and are flushed after reconnecting.
+// Connection setup and recovery live in LteModule.
+void CellularTask(void* pvParameters) {
+    uint8_t buffer[telemetry_v1_Telemetry_size];
+
+    while (true) {
+        if (!lte.isConnected()) {
+            if (!lte.connect()) {
+                LOG_PRINTF("LTE: connect failed, retry in %lu s\n", CELLULAR_RECONNECT_DELAY_MS / 1000);
+                vTaskDelay(pdMS_TO_TICKS(CELLULAR_RECONNECT_DELAY_MS));
+                continue;
+            }
+        }
+
+        // Block until a record arrives. Polling with a 0 timeout would spin this
+        // task and starve the idle task.
+        telemetry_v1_Telemetry record = telemetry_v1_Telemetry_init_zero;
+        if (!pipeline.popCloudData(record, pdMS_TO_TICKS(CELLULAR_QUEUE_WAIT_MS))) continue;
+
+        pb_ostream_t stream = pb_ostream_from_buffer(buffer, sizeof(buffer));
+        if (!pb_encode(&stream, telemetry_v1_Telemetry_fields, &record)) {
+            LOG_PRINTF("LTE: encode failed (seq %lu): %s\n",
+                       (unsigned long)record.sequence, PB_GET_ERROR(&stream));
+            continue;
+        }
+
+        // On failure LteModule closes the socket; the next iteration reconnects.
+        // This one record is lost (UDP gives no delivery guarantee anyway).
+        if (lte.send(buffer, stream.bytes_written)) {
+            LOG_PRINTF("LTE: sent seq %lu (%u bytes, %u queued)\n",
+                       (unsigned long)record.sequence, (unsigned)stream.bytes_written,
+                       (unsigned)pipeline.cloudQueueCount());
+        }
+    }
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////

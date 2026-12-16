@@ -313,10 +313,14 @@ buf generate
 
 telemetry_v1_Telemetry msg = telemetry_v1_Telemetry_init_zero;
 GNSSData g = gnss.getData();
+// 受信が止まっても fixOk は true のまま残るため、PVT の受信時刻でも鮮度を確認する
+const bool fixOk = g.fixOk && (millis() - g.rxMillis) <= 1000;
 msg.sequence = seq++;
-msg.lat_e7   = g.lat_e7;   // ドライバも 1e-7 度の整数で持つのでそのまま代入
+msg.lat_e7   = g.lat_e7;   // ドライバも 1e-7 度の整数で持つのでそのまま代入。fix_ok=false なら最後に受信した位置
 msg.lon_e7   = g.lon_e7;
 msg.siv      = g.siv;
+msg.fix_ok   = fixOk;      // 設定しないと常に false（無効な測位）として送られる
+msg.speed    = fixOk ? g.speed / 1000.0f : 0.0f;  // mm/s -> m/s
 
 uint8_t buf[telemetry_v1_Telemetry_size];   // 最大エンコード長（生成ヘッダで定義）
 pb_ostream_t stream = pb_ostream_from_buffer(buf, sizeof(buf));
@@ -326,7 +330,7 @@ if (!pb_encode(&stream, telemetry_v1_Telemetry_fields, &msg)) {
 // buf[0 .. stream.bytes_written) がシリアライズ結果
 ```
 
-- エンコード後の最大長は `telemetry_v1_Telemetry_size`（現在 52 byte）です。
+- エンコード後の最大長は `telemetry_v1_Telemetry_size`（現在 54 byte）です。
 - 結果はバイナリなので、`Wio.SocketSend(connectId, const byte*, int)` のようにデータ長を渡す API で送ります（`const char*` 版は NUL 終端の文字列として扱われます）。
 - 受信側では同じ `.proto` から各言語のコードを生成してデコードします。手元での確認は `protoc -I proto --decode=telemetry.v1.Telemetry telemetry/v1/telemetry.proto < data.bin` でできます。
 

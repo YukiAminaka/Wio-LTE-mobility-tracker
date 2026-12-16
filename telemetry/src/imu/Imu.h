@@ -1,8 +1,8 @@
 #pragma once
 #include <cstdint>
-#include <freertos/FreeRTOS.h>
-#include <freertos/portmacro.h>
-#include <freertos/semphr.h>
+#include <STM32FreeRTOS.h>
+#include <portmacro.h>
+#include <semphr.h>
 
 struct IMUData {
     float accelX, accelY, accelZ;
@@ -17,8 +17,8 @@ public:
         uint8_t gyroODR = 0x09;     // BMI2_GYR_ODR_200HZ
         int maxRetries = 5;
         unsigned long retryDelayMs = 500;
-        int8_t sdaPin = 5;   // XIAO ESP32-S3 default
-        int8_t sclPin = 6;   // XIAO ESP32-S3 default
+        uint8_t sdaPin = PIN_WIRE_SDA;   // Wio LTE Grove I2C: PB9
+        uint8_t sclPin = PIN_WIRE_SCL;   // Wio LTE Grove I2C: PB8
     };
 
     bool begin();
@@ -37,6 +37,5 @@ public:
 
 private:
     IMUData data_ = {};
-    mutable portMUX_TYPE mutex_ = portMUX_INITIALIZER_UNLOCKED;
     SemaphoreHandle_t i2cMutex_ = nullptr;
 };

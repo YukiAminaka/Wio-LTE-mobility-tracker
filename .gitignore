@@ -5,3 +5,5 @@
 env/
 
 CLAUDE.md
+# arduino build output
+telemetry/build/

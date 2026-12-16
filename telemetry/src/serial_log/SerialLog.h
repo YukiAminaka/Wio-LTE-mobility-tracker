@@ -4,7 +4,7 @@
 //
 // Usage:
 //   setup() {
-//     Serial.begin(115200);
+//     SerialUSB.begin(115200);
 //     SerialLog::init();    // call once, before tasks start
 //   }
 //
@@ -29,7 +29,7 @@
 
 namespace SerialLog {
     // Create the recursive mutex. Idempotent - safe to call multiple times.
-    // Must be called after Serial.begin() and before any task that logs.
+    // Must be called after LOG_SERIAL.begin() and before any task that logs.
     void init();
 
     // For diagnostics / tests.
@@ -47,7 +47,13 @@ private:
     bool _locked;
 };
 
-#define LOG_PRINT(...)   do { SerialLogGuard _slg; Serial.print(__VA_ARGS__); } while(0)
-#define LOG_PRINTLN(...) do { SerialLogGuard _slg; Serial.println(__VA_ARGS__); } while(0)
-#define LOG_PRINTF(...)  do { SerialLogGuard _slg; Serial.printf(__VA_ARGS__); } while(0)
-#define LOG_WRITE(...)   do { SerialLogGuard _slg; Serial.write(__VA_ARGS__); } while(0)
+// Wio LTE (SeeedJP core) では `Serial` は USART1 = Grove UART (PB6/PB7) で、
+// GNSS モジュールとの通信に使う。ログは USB CDC の SerialUSB に出す。
+#ifndef LOG_SERIAL
+#define LOG_SERIAL SerialUSB
+#endif
+
+#define LOG_PRINT(...)   do { SerialLogGuard _slg; LOG_SERIAL.print(__VA_ARGS__); } while(0)
+#define LOG_PRINTLN(...) do { SerialLogGuard _slg; LOG_SERIAL.println(__VA_ARGS__); } while(0)
+#define LOG_PRINTF(...)  do { SerialLogGuard _slg; LOG_SERIAL.printf(__VA_ARGS__); } while(0)
+#define LOG_WRITE(...)   do { SerialLogGuard _slg; LOG_SERIAL.write(__VA_ARGS__); } while(0)

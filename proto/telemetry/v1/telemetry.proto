@@ -20,8 +20,14 @@ message Telemetry {
   // 姿勢角 [deg]
   float roll = 6;
   float pitch = 7;
-  // 方位 [deg]
+  // 進行方向 [deg]（真北 0、時計回り、0〜360）。GNSS の headMot から得る。
+  // 低速時や fix_ok = false の間は信頼できないので、最後に有効だった値を保持する。
+  // 一度も有効な値が得られていなければ 0。
   float heading = 8;
-  // 速度 [m/s]
+  // 速度 [m/s]。fix_ok = false のときは 0。
   float speed = 9;
+  // 位置・速度が現在の有効な測位かどうか。
+  // GNSS が測位有効 (gnssFixOK) と判定し、かつその PVT を直近に受信している場合のみ true。
+  // false のとき lat_e7 / lon_e7 は最後に受信した位置（現在位置として扱わないこと）。
+  bool fix_ok = 10;
 }
