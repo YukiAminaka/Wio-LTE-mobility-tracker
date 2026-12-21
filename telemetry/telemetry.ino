@@ -9,7 +9,7 @@
 #include "src/lte_module/LteModule.h"
 
 // ---- Operation Parameters ----
-static constexpr int CLOUD_SEND_DIVISOR = 50;   // 50Hz / 50 = 1Hz cloud send
+static constexpr int CLOUD_SEND_DIVISOR = 5;   // 50Hz / 5 = 10Hz cloud send
 static constexpr unsigned long TIME_RESYNC_INTERVAL_MS = 10UL * 60 * 1000;  // 10 min
 static constexpr unsigned long TIME_RESYNC_RETRY_MS = 10UL * 1000;          // retry after a failed re-sync
 // A PVT older than this means the receiver has stopped streaming; re-syncing to
@@ -21,7 +21,8 @@ static constexpr uint8_t GNSS_MIN_SIV = 3;                    // minimum satelli
 static constexpr unsigned long GNSS_FIX_TIMEOUT_MS = 300000;  // 5 min - restart if no fix
 static constexpr unsigned long CELLULAR_RECONNECT_DELAY_MS = 10UL * 1000;
 // How long CellularTask blocks on an empty queue before re-checking the link.
-// Records arrive at 1 Hz, so this only expires if the producer has stalled.
+// Records arrive at 10 Hz once getImuTask is running; until the GNSS fix is
+// acquired there is no producer, so the wait simply times out and repeats.
 static constexpr unsigned long CELLULAR_QUEUE_WAIT_MS = 5000;
 
 // ---- Driver Instances ----
@@ -83,22 +84,7 @@ void setup() {
       while (1) { delay(1000); }  // scheduler not started yet
   }
 
-  // Wait for GNSS satellite fix (>= GNSS_MIN_SIV satellites) and valid time.
-  // Block here until fix is acquired; restart if timeout expires.
-  LOG_PRINTF("Waiting for GNSS fix (>= %u satellites)...\n", GNSS_MIN_SIV);
-  if (!gnss.waitForValidTime(GNSS_FIX_TIMEOUT_MS)) {
-      LOG_PRINTLN("FATAL: GNSS fix not acquired within timeout, restarting");
-      NVIC_SystemReset();
-  }
-
-  // Anchor the time base before any task produces a timestamp.
-  if (!TimeSync::syncFromGnss(gnss.getTime())) {
-      LOG_PRINTLN("FATAL: initial time sync from GNSS failed, restarting");
-      NVIC_SystemReset();
-  }
-  LOG_PRINTLN("Time synced from GNSS");
-
-  // Initialize data pipeline
+  // Initialize data pipeline (CellularTask reads it from the start)
   SensorDataPipeline::Config pipeConfig;
   if (!pipeline.begin(pipeConfig)) {
       LOG_PRINTLN("FATAL: Pipeline init failed");
@@ -106,10 +92,13 @@ void setup() {
   }
 
   LOG_PRINTLN("### Start tasks.");
+  // The GNSS fix wait and the LTE connect each take tens of seconds, so they
+  // run side by side: getGnssTask waits for the fix (yielding between polls)
+  // while CellularTask connects. getImuTask is started by getGnssTask once the
+  // time base is anchored, so no record is produced without a valid timestamp.
   // GNSS runs above IMU: its loop is short, but it must not be held off long
   // enough for the 64-byte UART buffer to overflow.
   xTaskCreate(getGnssTask, nullptr, 8192 / 4, nullptr, 3, nullptr);
-  xTaskCreate(getImuTask, nullptr, 8192 / 4, nullptr, 2, nullptr);
   xTaskCreate(CellularTask, nullptr, 8192 / 4, nullptr, 1, nullptr);
 
   LOG_PRINTLN("### Setup completed.");
@@ -176,13 +165,34 @@ void getImuTask(void* pvParameters) {
 }
 
 // ---- Task: GNSS reception + time re-sync ----
-// Polls the UART far faster than the 20 Hz solution rate: the job here is to
-// drain the 64-byte RX buffer before it overflows, not to sample at 20 Hz.
-// Parsed NAV-PVT data is published through gnss.getData()/getTime().
+// First waits for a GNSS fix (>= GNSS_MIN_SIV satellites) and valid time,
+// anchors the time base and starts getImuTask. Restarts the board if no fix
+// arrives within GNSS_FIX_TIMEOUT_MS.
+// After that it polls the UART far faster than the 20 Hz solution rate: the job
+// here is to drain the 64-byte RX buffer before it overflows, not to sample at
+// 20 Hz. Parsed NAV-PVT data is published through gnss.getData()/getTime().
 void getGnssTask(void* pvParameters) {
+    LOG_PRINTF("Waiting for GNSS fix (>= %u satellites)...\n", GNSS_MIN_SIV);
+    if (!gnss.waitForValidTime(GNSS_FIX_TIMEOUT_MS)) {
+        LOG_PRINTLN("FATAL: GNSS fix not acquired within timeout, restarting");
+        NVIC_SystemReset();
+    }
+
+    // Anchor the time base before any task produces a timestamp.
+    if (!TimeSync::syncFromGnss(gnss.getTime())) {
+        LOG_PRINTLN("FATAL: initial time sync from GNSS failed, restarting");
+        NVIC_SystemReset();
+    }
+    LOG_PRINTLN("Time synced from GNSS");
+
+    if (xTaskCreate(getImuTask, nullptr, 8192 / 4, nullptr, 2, nullptr) != pdPASS) {
+        LOG_PRINTLN("FATAL: IMU task creation failed, restarting");
+        NVIC_SystemReset();
+    }
+
     const TickType_t xFrequency = pdMS_TO_TICKS(GNSSDriver::UART_DRAIN_INTERVAL_MS);
     TickType_t xLastWakeTime = xTaskGetTickCount();
-    unsigned long lastResyncMs = millis();  // setup() has just synced
+    unsigned long lastResyncMs = millis();  // just synced above
     unsigned long resyncAfterMs = TIME_RESYNC_INTERVAL_MS;
 
     while (1) {
@@ -212,8 +222,9 @@ void getGnssTask(void* pvParameters) {
 // ---- Task: Cellular Data Transmission ----
 // Takes telemetry records off the pipeline queue, encodes them as protobuf and
 // sends one UDP datagram per record to SORACOM Harvest. The send rate follows
-// the producer (getImuTask, 1 Hz); while the link is down records stay in the
-// queue and are flushed after reconnecting.
+// the producer (getImuTask, 10 Hz); while the link is down records stay in the
+// queue and are flushed after reconnecting. If the queue fills up meanwhile,
+// the oldest records are dropped so the newest ones are sent.
 // Connection setup and recovery live in LteModule.
 void CellularTask(void* pvParameters) {
     uint8_t buffer[telemetry_v1_Telemetry_size];

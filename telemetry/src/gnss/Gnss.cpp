@@ -2,6 +2,7 @@
 #include <SparkFun_u-blox_GNSS_v3.h>
 #include "../serial_log/SerialLog.h"
 #include <Arduino.h>
+#include <STM32FreeRTOS.h>
 
 static SFE_UBLOX_GNSS_SERIAL gnss_; // シリアル通信でu-blox GNSSモジュールと通信するためのオブジェクト
 
@@ -110,6 +111,9 @@ bool GNSSDriver::waitForValidTime(unsigned long timeoutMs) {
     // smaller than one NAV-PVT frame (108 bytes), so the port has to be drained
     // every few ms or frames are truncated and never parse. Only the progress
     // log follows pollIntervalMs.
+    // Waits with vTaskDelay so lower-priority tasks (the LTE connect) run
+    // meanwhile; Arduino delay() busy-waits. That needs a running scheduler.
+    configASSERT(xTaskGetSchedulerState() == taskSCHEDULER_RUNNING);
     const unsigned long start = millis();
     unsigned long lastLog = start;
     while (millis() - start < timeoutMs) {
@@ -129,7 +133,7 @@ bool GNSSDriver::waitForValidTime(unsigned long timeoutMs) {
                        (unsigned long)pvtCount_, (unsigned)fixType_, d.siv, (int)t.valid);
             lastLog = millis();
         }
-        delay(UART_DRAIN_INTERVAL_MS);
+        vTaskDelay(pdMS_TO_TICKS(UART_DRAIN_INTERVAL_MS));
     }
     return false;
 }
