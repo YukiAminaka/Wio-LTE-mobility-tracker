@@ -21,11 +21,25 @@ bool SensorDataPipeline::begin(const Config& config) {
 }
 
 bool SensorDataPipeline::pushCloudData(const telemetry_v1_Telemetry& data) {
-    if (xQueueSend(cloudQueue_, &data, (TickType_t)0) != pdTRUE) {
+    if (xQueueSend(cloudQueue_, &data, (TickType_t)0) == pdTRUE) return true;
+
+    // Queue full: the newest record matters most, so make room by discarding
+    // the oldest one. CellularTask may pop concurrently, in which case the
+    // receive finds nothing to discard and the retry succeeds anyway.
+    telemetry_v1_Telemetry discarded;
+    if (xQueueReceive(cloudQueue_, &discarded, (TickType_t)0) == pdTRUE) {
         cloudDropCount_++;
         if (cloudDropCount_ % 100 == 1) {
-            LOG_PRINTF("SensorDataPipeline: cloud queue full, dropped %lu packets\n", cloudDropCount_);
+            LOG_PRINTF("SensorDataPipeline: cloud queue full, dropped oldest (seq %lu, %lu total)\n",
+                       (unsigned long)discarded.sequence, cloudDropCount_);
         }
+    }
+
+    // Single producer, so the slot freed above cannot be taken by anyone else.
+    if (xQueueSend(cloudQueue_, &data, (TickType_t)0) != pdTRUE) {
+        cloudDropCount_++;
+        LOG_PRINTF("SensorDataPipeline: cloud queue full, dropped newest (seq %lu)\n",
+                   (unsigned long)data.sequence);
         return false;
     }
     return true;

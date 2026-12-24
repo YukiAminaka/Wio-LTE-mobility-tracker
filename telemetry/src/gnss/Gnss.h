@@ -62,7 +62,9 @@ public:
     /// Thread-safe read of latest GNSS time
     GNSSTime getTime() const;
 
-    /// Wait for valid GNSS time with timeout (blocking, use in setup only)
+    /// Wait for valid GNSS time with timeout (blocking). Call from a task only
+    /// (after vTaskStartScheduler): it waits with vTaskDelay so lower-priority
+    /// tasks keep running meanwhile.
     bool waitForValidTime(unsigned long timeoutMs = 300000);
 
 private:

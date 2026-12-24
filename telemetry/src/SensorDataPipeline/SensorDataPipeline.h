@@ -21,8 +21,10 @@ public:
     bool begin();
     bool begin(const Config& config);
 
-    /// Push telemetry record to cloud queue (non-blocking)
-    /// Returns true if queued, false if queue full (dropped)
+    /// Push telemetry record to cloud queue (non-blocking).
+    /// If the queue is full, the oldest record is discarded to make room, so the
+    /// queue always holds the most recent records. Call from one producer task only.
+    /// Returns false only if the new record itself could not be queued.
     bool pushCloudData(const telemetry_v1_Telemetry& data);
 
     /// Receive one record from cloud queue (blocking)
