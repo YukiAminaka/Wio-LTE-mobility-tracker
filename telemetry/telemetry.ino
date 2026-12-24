@@ -24,6 +24,11 @@ static constexpr unsigned long CELLULAR_RECONNECT_DELAY_MS = 10UL * 1000;
 // Records arrive at 10 Hz once getImuTask is running; until the GNSS fix is
 // acquired there is no producer, so the wait simply times out and repeats.
 static constexpr unsigned long CELLULAR_QUEUE_WAIT_MS = 5000;
+// SORACOM Beam MQTT entry point. Beam forwards to the MQTT broker configured
+// in the SIM group (the destination and any IMSI-in-topic option live there).
+static constexpr const char* BEAM_MQTT_HOST = "beam.soracom.io";
+static constexpr int BEAM_MQTT_PORT = 1883;
+static constexpr const char* MQTT_TOPIC = "bicycle/telemetry";
 
 // ---- Driver Instances ----
 static GNSSDriver gnss;
@@ -63,7 +68,13 @@ void setup() {
   }
 
   LOG_PRINTLN("### I/O Initialize.");
-  lte.init();
+  LteModule::Config lteConfig;
+  lteConfig.transport = LteModule::Transport::Mqtt;
+  lteConfig.host = BEAM_MQTT_HOST;
+  lteConfig.port = BEAM_MQTT_PORT;
+  lteConfig.mqttTopic = MQTT_TOPIC;
+  // mqttClientId is left as nullptr: the SIM's IMSI is used.
+  lte.init(lteConfig);
 
   // Grove connectors (UART: GNSS, I2C: IMU) are unpowered until this is called.
   LOG_PRINTLN("### Power supply ON (Grove).");
@@ -230,7 +241,7 @@ void getGnssTask(void* pvParameters) {
 
 // ---- Task: Cellular Data Transmission ----
 // Takes telemetry records off the pipeline queue, encodes them as protobuf and
-// sends one UDP datagram per record to SORACOM Harvest. The send rate follows
+// publishes one MQTT message (QoS 0) per record to SORACOM Beam. The send rate follows
 // the producer (getImuTask, 10 Hz); while the link is down records stay in the
 // queue and are flushed after reconnecting. If the queue fills up meanwhile,
 // the oldest records are dropped so the newest ones are sent.
@@ -250,7 +261,12 @@ void CellularTask(void* pvParameters) {
         // Block until a record arrives. Polling with a 0 timeout would spin this
         // task and starve the idle task.
         telemetry_v1_Telemetry record = telemetry_v1_Telemetry_init_zero;
-        if (!pipeline.popCloudData(record, pdMS_TO_TICKS(CELLULAR_QUEUE_WAIT_MS))) continue;
+        if (!pipeline.popCloudData(record, pdMS_TO_TICKS(CELLULAR_QUEUE_WAIT_MS))) {
+            // Nothing to send (e.g. still waiting for the GNSS fix): keep the
+            // MQTT session alive. On failure the next iteration reconnects.
+            lte.maintain();
+            continue;
+        }
 
         pb_ostream_t stream = pb_ostream_from_buffer(buffer, sizeof(buffer));
         if (!pb_encode(&stream, telemetry_v1_Telemetry_fields, &record)) {
@@ -260,7 +276,7 @@ void CellularTask(void* pvParameters) {
         }
 
         // On failure LteModule closes the socket; the next iteration reconnects.
-        // This one record is lost (UDP gives no delivery guarantee anyway).
+        // This one record is lost (QoS 0 gives no delivery guarantee anyway).
         if (lte.send(buffer, stream.bytes_written)) {
             LOG_PRINTF("LTE: sent seq %lu (%u bytes, %u queued)\n",
                        (unsigned long)record.sequence, (unsigned)stream.bytes_written,
