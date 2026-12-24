@@ -88,7 +88,7 @@ void setup() {
   SensorDataPipeline::Config pipeConfig;
   if (!pipeline.begin(pipeConfig)) {
       LOG_PRINTLN("FATAL: Pipeline init failed");
-      NVIC_SystemReset();
+      while (1) { delay(1000); }
   }
 
   LOG_PRINTLN("### Start tasks.");
@@ -98,8 +98,16 @@ void setup() {
   // time base is anchored, so no record is produced without a valid timestamp.
   // GNSS runs above IMU: its loop is short, but it must not be held off long
   // enough for the 64-byte UART buffer to overflow.
-  xTaskCreate(getGnssTask, nullptr, 8192 / 4, nullptr, 3, nullptr);
-  xTaskCreate(CellularTask, nullptr, 8192 / 4, nullptr, 1, nullptr);
+  // getGnssTask owns the fix timeout and the IMU start, so if it is missing
+  // nothing would ever be produced: fail here while setup() still owns startup.
+  if (xTaskCreate(getGnssTask, nullptr, 8192 / 4, nullptr, 3, nullptr) != pdPASS) {
+      LOG_PRINTLN("FATAL: GNSS task creation failed");
+      while (1) { delay(1000); }  // scheduler not started yet
+  }
+  if (xTaskCreate(CellularTask, nullptr, 8192 / 4, nullptr, 1, nullptr) != pdPASS) {
+      LOG_PRINTLN("FATAL: Cellular task creation failed");
+      while (1) { delay(1000); }  // scheduler not started yet
+  }
 
   LOG_PRINTLN("### Setup completed.");
   vTaskStartScheduler();
