@@ -194,8 +194,9 @@ void getGnssTask(void* pvParameters) {
     LOG_PRINTLN("Time synced from GNSS");
 
     if (xTaskCreate(getImuTask, nullptr, 8192 / 4, nullptr, 2, nullptr) != pdPASS) {
-        LOG_PRINTLN("FATAL: IMU task creation failed, restarting");
-        NVIC_SystemReset();
+        // Out of heap: a reset would fail the same way, so stop here instead.
+        LOG_PRINTLN("FATAL: IMU task creation failed");
+        vTaskSuspend(NULL);  // scheduler is running: delay() would busy-wait
     }
 
     const TickType_t xFrequency = pdMS_TO_TICKS(GNSSDriver::UART_DRAIN_INTERVAL_MS);
