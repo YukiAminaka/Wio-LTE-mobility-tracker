@@ -35,23 +35,58 @@ static void pvtCallback(UBX_NAV_PVT_data_t *pvt) {
     time_.minute    = pvt->min;
     time_.second    = pvt->sec;
     time_.millisecond = pvt->iTOW % 1000;  // matches getMillisecond() implementation
-    time_.valid     = pvt->valid.bits.validDate && pvt->valid.bits.validTime;
+    time_.valid     = pvt->valid.bits.validDate && pvt->valid.bits.validTime &&
+                      pvt->valid.bits.fullyResolved;
     time_.rxMillis  = rxMillis;
     taskEXIT_CRITICAL();
 }
+
+// Diagnostic: passes everything through to the GNSS UART and counts the bytes
+// the library reads, so the actual UART load (bytes/s vs the baud-rate limit)
+// can be logged. Only the GNSS task reads it, so a plain counter is enough.
+class CountingStream : public Stream {
+public:
+    explicit CountingStream(Stream& s) : s_(s) {}
+    int available() override { return s_.available(); }
+    int read() override {
+        const int c = s_.read();
+        if (c >= 0) rxBytes_++;
+        return c;
+    }
+    int peek() override { return s_.peek(); }
+    void flush() override { s_.flush(); }
+    size_t write(uint8_t b) override { return s_.write(b); }
+    size_t write(const uint8_t* buf, size_t len) override { return s_.write(buf, len); }
+    uint32_t rxBytes() const { return rxBytes_; }
+private:
+    Stream& s_;
+    volatile uint32_t rxBytes_ = 0;
+};
+static CountingStream gnssStream_(Serial);
+
+uint32_t GNSSDriver::rxByteCount() const { return gnssStream_.rxBytes(); }
+uint32_t GNSSDriver::pvtCount() const { return pvtCount_; }
 
 bool GNSSDriver::begin(const Config& config) {
     config_ = config;
     Serial.begin(config.baudRate);
 
     int retries = 0;
-    while (!gnss_.begin(Serial)) { //Connect to the u-blox module using Serial (UART)
+    while (!gnss_.begin(gnssStream_)) { //Connect to the u-blox module using Serial (UART)
         if (++retries > config.maxRetries) {
             LOG_PRINTF("GNSSDriver: init failed after %d retries\n", config.maxRetries);
             return false;
         }
         delay(config.retryDelayMs);
     }
+
+    // UBX-NAV-SIG is ~16 bytes per tracked signal (hundreds of bytes per epoch
+    // with multi-GNSS + L5). Left enabled in BBR (e.g. by the SparkFun NAV_SIG
+    // example), it saturated the 38400-baud UART at the solution rate, so
+    // NAV-PVT arrived ~5 s late and the time base was ~5 s behind. Turn it off
+    // explicitly, in RAM and BBR, whatever the receiver has stored.
+    if (!gnss_.setVal8(UBLOX_CFG_MSGOUT_UBX_NAV_SIG_UART1, 0, VAL_LAYER_RAM_BBR))
+        LOG_PRINTLN("GNSSDriver: WARNING disable NAV-SIG on UART1 failed");
 
     if (!gnss_.setUART1Output(COM_TYPE_UBX)) //Set the UART1 port to output UBX only (turn off NMEA noise)
         LOG_PRINTLN("GNSSDriver: WARNING setUART1Output failed");

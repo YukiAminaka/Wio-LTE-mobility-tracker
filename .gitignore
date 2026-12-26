@@ -7,3 +7,6 @@ env/
 CLAUDE.md
 # arduino build output
 telemetry/build/
+
+# serial logs (make log)
+telemetry/logs/

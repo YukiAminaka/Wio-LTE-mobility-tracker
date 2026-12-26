@@ -8,8 +8,9 @@
 //   epochMs = baseEpochMs + (millis() - baseMillis)
 //
 // millis() is monotonic and fine-grained, so every sample gets its own time,
-// while GNSS supplies the absolute offset and periodically corrects crystal
-// drift (tens of ppm, i.e. well under a second per hour). No RTC is involved:
+// while GNSS supplies the absolute offset and periodically corrects the drift
+// of millis() (measured at ~0.1 % slow on this board, hence a short re-sync
+// interval in telemetry.ino). No RTC is involved:
 // setup() refuses to start without GNSS time, and if GNSS drops out later,
 // counting millis() from the last anchor is as good as an RTC would be.
 //
