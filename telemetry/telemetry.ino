@@ -10,14 +10,21 @@
 
 // ---- Operation Parameters ----
 static constexpr int CLOUD_SEND_DIVISOR = 5;   // 50Hz / 5 = 10Hz cloud send
-static constexpr unsigned long TIME_RESYNC_INTERVAL_MS = 10UL * 60 * 1000;  // 10 min
+// millis() runs ~0.1 % slow against GNSS time on this board (~1 ms/s, seen as
+// a steadily growing measured_at -> server offset). Re-syncing every 10 s caps
+// the accumulated error at ~10 ms; NAV-PVT now arrives ~50 ms after its epoch,
+// so frequent re-anchoring is cheap and safe.
+static constexpr unsigned long TIME_RESYNC_INTERVAL_MS = 10UL * 1000;       // 10 s
 static constexpr unsigned long TIME_RESYNC_RETRY_MS = 10UL * 1000;          // retry after a failed re-sync
+// A re-sync normally corrects ~+10 ms (the millis() drift over 10 s). Only log
+// corrections larger than this, which point at a jump or a GNSS problem.
+static constexpr int32_t TIME_RESYNC_LOG_THRESHOLD_MS = 50;
 // A PVT older than this means the receiver has stopped streaming; re-syncing to
 // it would only re-apply the anchor we already have.
 static constexpr unsigned long GNSS_PVT_STALE_MS = 1000;
 // Below this ground speed headMot is mostly noise, so the last heading is kept.
 static constexpr int32_t HEADING_MIN_SPEED_MMPS = 500;  // 0.5 m/s
-static constexpr uint8_t GNSS_MIN_SIV = 3;                    // minimum satellites required before proceeding
+static constexpr uint8_t GNSS_MIN_SIV = 4;                    // minimum satellites required before proceeding
 static constexpr unsigned long GNSS_FIX_TIMEOUT_MS = 300000;  // 5 min - restart if no fix
 static constexpr unsigned long CELLULAR_RECONNECT_DELAY_MS = 10UL * 1000;
 // How long CellularTask blocks on an empty queue before re-checking the link.
@@ -187,9 +194,9 @@ void getImuTask(void* pvParameters) {
 // First waits for a GNSS fix (>= GNSS_MIN_SIV satellites) and valid time,
 // anchors the time base and starts getImuTask. Restarts the board if no fix
 // arrives within GNSS_FIX_TIMEOUT_MS.
-// After that it polls the UART far faster than the 20 Hz solution rate: the job
+// After that it polls the UART far faster than the 10 Hz solution rate: the job
 // here is to drain the 64-byte RX buffer before it overflows, not to sample at
-// 20 Hz. Parsed NAV-PVT data is published through gnss.getData()/getTime().
+// 10 Hz. Parsed NAV-PVT data is published through gnss.getData()/getTime().
 void getGnssTask(void* pvParameters) {
     LOG_PRINTF("Waiting for GNSS fix (>= %u satellites)...\n", GNSS_MIN_SIV);
     if (!gnss.waitForValidTime(GNSS_FIX_TIMEOUT_MS)) {
@@ -224,7 +231,9 @@ void getGnssTask(void* pvParameters) {
             int32_t correctionMs = 0;
 
             if (fresh && TimeSync::syncFromGnss(t, &correctionMs)) {
-                LOG_PRINTF("Time re-synced from GNSS (correction %ld ms)\n", (long)correctionMs);
+                if (correctionMs > TIME_RESYNC_LOG_THRESHOLD_MS || correctionMs < -TIME_RESYNC_LOG_THRESHOLD_MS) {
+                    LOG_PRINTF("Time re-synced from GNSS (correction %ld ms)\n", (long)correctionMs);
+                }
                 resyncAfterMs = TIME_RESYNC_INTERVAL_MS;
             } else {
                 // Keep running on millis() from the last anchor; just try again soon.

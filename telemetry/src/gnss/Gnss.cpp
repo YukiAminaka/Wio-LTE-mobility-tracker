@@ -35,7 +35,8 @@ static void pvtCallback(UBX_NAV_PVT_data_t *pvt) {
     time_.minute    = pvt->min;
     time_.second    = pvt->sec;
     time_.millisecond = pvt->iTOW % 1000;  // matches getMillisecond() implementation
-    time_.valid     = pvt->valid.bits.validDate && pvt->valid.bits.validTime;
+    time_.valid     = pvt->valid.bits.validDate && pvt->valid.bits.validTime &&
+                      pvt->valid.bits.fullyResolved;
     time_.rxMillis  = rxMillis;
     taskEXIT_CRITICAL();
 }
@@ -52,6 +53,14 @@ bool GNSSDriver::begin(const Config& config) {
         }
         delay(config.retryDelayMs);
     }
+
+    // UBX-NAV-SIG is ~16 bytes per tracked signal (hundreds of bytes per epoch
+    // with multi-GNSS + L5). Left enabled in BBR (e.g. by the SparkFun NAV_SIG
+    // example), it saturated the 38400-baud UART at the solution rate, so
+    // NAV-PVT arrived ~5 s late and the time base was ~5 s behind. Turn it off
+    // explicitly, in RAM and BBR, whatever the receiver has stored.
+    if (!gnss_.setVal8(UBLOX_CFG_MSGOUT_UBX_NAV_SIG_UART1, 0, VAL_LAYER_RAM_BBR))
+        LOG_PRINTLN("GNSSDriver: WARNING disable NAV-SIG on UART1 failed");
 
     if (!gnss_.setUART1Output(COM_TYPE_UBX)) //Set the UART1 port to output UBX only (turn off NMEA noise)
         LOG_PRINTLN("GNSSDriver: WARNING setUART1Output failed");

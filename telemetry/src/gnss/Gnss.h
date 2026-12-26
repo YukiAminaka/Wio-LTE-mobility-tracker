@@ -26,6 +26,9 @@ struct GNSSTime {
     uint8_t minute;
     uint8_t second;
     uint16_t millisecond;  // 0-999, from UBX NAV-PVT nano field
+    // validDate && validTime && fullyResolved. validTime alone can be set
+    // while the receiver still has whole-second uncertainty (seen at startup
+    // with tAcc = 0xFFFFFFFF), so the time base must not be anchored on it.
     bool valid;
     // millis() when this NAV-PVT was handed to us. The UTC fields above are the
     // epoch the receiver solved for, which is already in the past by the time we
@@ -43,7 +46,10 @@ public:
 
     struct Config {
         uint32_t baudRate = 38400;
-        uint16_t measurementRateMs = 50;  // 20Hz
+        // NEO-F10N: max 20 Hz only with a single GNSS; with the default
+        // multi-GNSS (+ L5) set 10 Hz is the safe rate. The cloud send rate is
+        // 10 Hz as well, so nothing is lost.
+        uint16_t measurementRateMs = 100;  // 10Hz
         bool enableL5 = true;
         int maxRetries = 30;
         uint8_t minSIV = 4;
