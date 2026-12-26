@@ -73,6 +73,11 @@ public:
     /// tasks keep running meanwhile.
     bool waitForValidTime(unsigned long timeoutMs = 300000);
 
+    /// Diagnostics: bytes read from the GNSS UART and NAV-PVT frames parsed
+    /// since boot. Both wrap; take differences.
+    uint32_t rxByteCount() const;
+    uint32_t pvtCount() const;
+
 private:
     Config config_ = {};    
 };

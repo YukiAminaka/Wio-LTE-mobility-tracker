@@ -41,12 +41,38 @@ static void pvtCallback(UBX_NAV_PVT_data_t *pvt) {
     taskEXIT_CRITICAL();
 }
 
+// Diagnostic: passes everything through to the GNSS UART and counts the bytes
+// the library reads, so the actual UART load (bytes/s vs the baud-rate limit)
+// can be logged. Only the GNSS task reads it, so a plain counter is enough.
+class CountingStream : public Stream {
+public:
+    explicit CountingStream(Stream& s) : s_(s) {}
+    int available() override { return s_.available(); }
+    int read() override {
+        const int c = s_.read();
+        if (c >= 0) rxBytes_++;
+        return c;
+    }
+    int peek() override { return s_.peek(); }
+    void flush() override { s_.flush(); }
+    size_t write(uint8_t b) override { return s_.write(b); }
+    size_t write(const uint8_t* buf, size_t len) override { return s_.write(buf, len); }
+    uint32_t rxBytes() const { return rxBytes_; }
+private:
+    Stream& s_;
+    volatile uint32_t rxBytes_ = 0;
+};
+static CountingStream gnssStream_(Serial);
+
+uint32_t GNSSDriver::rxByteCount() const { return gnssStream_.rxBytes(); }
+uint32_t GNSSDriver::pvtCount() const { return pvtCount_; }
+
 bool GNSSDriver::begin(const Config& config) {
     config_ = config;
     Serial.begin(config.baudRate);
 
     int retries = 0;
-    while (!gnss_.begin(Serial)) { //Connect to the u-blox module using Serial (UART)
+    while (!gnss_.begin(gnssStream_)) { //Connect to the u-blox module using Serial (UART)
         if (++retries > config.maxRetries) {
             LOG_PRINTF("GNSSDriver: init failed after %d retries\n", config.maxRetries);
             return false;
