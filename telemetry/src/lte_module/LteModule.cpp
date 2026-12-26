@@ -141,7 +141,9 @@ bool LteModule::openMqtt() {
     *p++ = (uint8_t)(config_.mqttKeepAliveSec & 0xFF);
     p += writeString(p, clientId, idLen);
 
-    LOG_PRINTF("LTE: MQTT CONNECT (client id \"%s\")\n", clientId);
+    // client id は既定で IMSI なので、そのままは出さない（make log でファイルに残るため）。
+    LOG_PRINTF("LTE: MQTT CONNECT (client id: %s, %u chars)\n",
+               config_.mqttClientId ? "custom" : "IMSI", (unsigned)idLen);
     if (!sendRaw(mqttBuffer_, p - mqttBuffer_)) return false;
 
     // ---- CONNACK: 0x20 0x02 <session present> <return code> ----

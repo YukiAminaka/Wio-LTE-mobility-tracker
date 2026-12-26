@@ -37,8 +37,13 @@ monitor:
 
 # シリアルモニターの出力を画面に出しつつ logs/ にも保存する。各行の先頭に PC の時刻 (ms) を付ける。
 # 止めるときは Ctrl+C。
+# パイプの途中 (arduino-cli monitor) の失敗も終了コードに出すため、このターゲットだけ bash + pipefail で動かす。
 LOG_DIR ?= logs
+log: SHELL := /bin/bash
+log: .SHELLFLAGS := -o pipefail -c
 log:
+	@# arduino-cli monitor はポートが無くても何も出さずに 0 で終わるので、先に確かめる。
+	@[ -e "$(PORT)" ] || { echo "$(PORT) が見つかりません" >&2; exit 1; }
 	@mkdir -p "$(LOG_DIR)"
 	@f="$(LOG_DIR)/serial-$$(date +%Y%m%d-%H%M%S).log"; echo "logging to $$f"; \
 	stdbuf -oL arduino-cli monitor -p $(PORT) --config baudrate=$(BAUDRATE) --quiet \
